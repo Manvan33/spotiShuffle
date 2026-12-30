@@ -1,4 +1,6 @@
 (() => {
+    const { t, icon, formatNumber, onChange } = window.SpotiI18n;
+
     const PLACEHOLDER_ART =
         "data:image/svg+xml;utf8," +
         encodeURIComponent(
@@ -8,22 +10,13 @@
                 "</svg>"
         );
 
-    const MYSTERY_ART =
-        "data:image/svg+xml;utf8," +
-        encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 300 300">' +
-                '<rect width="300" height="300" fill="#181818"/>' +
-                '<circle cx="150" cy="150" r="92" fill="#242424" stroke="#1db954" stroke-width="5"/>' +
-                '<text x="50%" y="52%" fill="#1db954" font-family="sans-serif" font-weight="bold" font-size="110" text-anchor="middle" dy=".35em">?</text>' +
-                "</svg>"
-        );
-
     const gameRoot = document.getElementById("game-container");
     const autoRevealSeconds = Number(gameRoot.dataset.autoRevealSeconds || 30);
 
     let currentSongData = null;
     let revealInterval = null;
     let isAutoRevealEnabled = false;
+    let isCurrentlyPlaying = false;
     let pollInterval = null;
     let isTransitioning = false;
     let transitionGraceUntil = 0;
@@ -47,9 +40,9 @@
         playerName: document.getElementById("player-name"),
         roundResults: document.getElementById("round-results"),
         btnLyrics: document.getElementById("btn-lyrics"),
+        btnLyricsLabel: document.getElementById("btn-lyrics-label"),
         lyricsBox: document.getElementById("lyrics-box"),
-        currentIndex: document.getElementById("current-index"),
-        totalSongs: document.getElementById("total-songs"),
+        songCounterText: document.getElementById("song-counter-text"),
         btnPlayPause: document.getElementById("btn-play-pause"),
         btnPrev: document.getElementById("btn-prev"),
         btnReveal: document.getElementById("btn-reveal"),
@@ -70,6 +63,14 @@
         toastTimeout = setTimeout(() => {
             els.toastBanner.classList.remove("visible");
         }, 5000);
+    }
+
+    function setPlayPauseButton(playing) {
+        isCurrentlyPlaying = playing;
+        if (!els.btnPlayPause) return;
+        els.btnPlayPause.innerHTML = playing
+            ? `${icon("pause")}<span>${t("host.pause")}</span>`
+            : `${icon("play")}<span>${t("host.play")}</span>`;
     }
 
     function stopPolling() {
@@ -98,22 +99,35 @@
             const row = document.createElement("div");
             row.className = `result-row ${r.correct ? "correct" : "wrong"}`;
 
-            const parts = [];
+            const left = document.createElement("span");
+            left.className = "result-row-detail";
+
+            const voterStrong = document.createElement("strong");
+            voterStrong.textContent = `${r.voter}:`;
+            left.appendChild(voterStrong);
+
+            const appendPart = (icoName, text) => {
+                const span = document.createElement("span");
+                span.className = "result-part";
+                span.innerHTML = icon(icoName);
+                const txt = document.createElement("span");
+                txt.textContent = text;
+                span.appendChild(txt);
+                left.appendChild(span);
+            };
+
             if (r.song_guess !== null && r.song_guess !== undefined) {
-                parts.push(`🎵 "${r.song_guess}" (${r.song_correct ? `+${r.song_points}` : "0"})`);
+                appendPart("music", `${r.song_guess} (${r.song_correct ? `+${r.song_points}` : "0"})`);
             }
             if (r.artist_guess !== null && r.artist_guess !== undefined) {
-                parts.push(`🎤 ${r.artist_guess} (${r.artist_correct ? `+${r.artist_points}` : "0"})`);
+                appendPart("mic", `${r.artist_guess} (${r.artist_correct ? `+${r.artist_points}` : "0"})`);
             }
             if (r.owner_guess !== null && r.owner_guess !== undefined) {
-                parts.push(`👤 ${r.owner_guess} (${r.owner_correct ? `+${r.owner_points}` : "0"})`);
+                appendPart("user", `${r.owner_guess} (${r.owner_correct ? `+${r.owner_points}` : "0"})`);
             }
 
-            const left = document.createElement("span");
-            left.textContent = `${r.voter}: ${parts.join(" · ")}`;
-
             const right = document.createElement("strong");
-            right.textContent = r.points > 0 ? `+${r.points} pts` : "0 pts";
+            right.textContent = r.points > 0 ? `+${formatNumber(r.points)} ${t("play.pts")}` : `0 ${t("play.pts")}`;
 
             row.append(left, right);
             els.roundResults.appendChild(row);
@@ -133,7 +147,6 @@
             if (dot) {
                 const isJoined = joinedSet.has(player);
                 dot.classList.toggle("online", isJoined);
-                dot.title = isJoined ? "Joined on phone" : "Not joined yet";
             }
             if (badge) {
                 badge.hidden = !votedSet.has(player);
@@ -141,7 +154,10 @@
         });
 
         if (els.joinedSummary) {
-            els.joinedSummary.textContent = `${joinedPlayers.length} / ${rows.length} joined`;
+            els.joinedSummary.textContent = t("host.joined_count", {
+                joined: joinedPlayers.length,
+                total: rows.length,
+            });
         }
 
         if (els.votesStatus && els.votesCount) {
@@ -149,7 +165,7 @@
                 els.votesStatus.hidden = false;
                 const allVoted = votedPlayers.length >= joinedPlayers.length;
                 els.votesStatus.classList.toggle("all-voted", allVoted);
-                els.votesCount.textContent = `${votedPlayers.length} / ${joinedPlayers.length}${allVoted ? " — Ready!" : ""}`;
+                els.votesCount.textContent = `${votedPlayers.length} / ${joinedPlayers.length}${allVoted ? ` — ${t("host.ready")}` : ""}`;
             } else {
                 els.votesStatus.hidden = true;
             }
@@ -174,22 +190,26 @@
 
         const hideSong = Boolean(data.guess_song && !data.revealed);
         els.songTitle.textContent = hideSong ? "???" : data.title;
-        els.songArtist.textContent = hideSong ? "Guess the song!" : data.artist;
+        els.songArtist.textContent = hideSong ? t("host.guess_song_prompt") : data.artist;
         els.albumArt.hidden = hideSong;
         if (!hideSong) {
             els.albumArt.src = data.image || PLACEHOLDER_ART;
         }
         els.playerName.textContent = data.player;
-        els.currentIndex.textContent = data.index;
-        els.totalSongs.textContent = data.total;
+        if (els.songCounterText) {
+            els.songCounterText.textContent = t("host.song_of", {
+                i: data.index,
+                total: data.total,
+            });
+        }
         els.btnPrev.disabled = !data.has_previous;
 
         els.playerBox.classList.toggle("visible", Boolean(data.revealed));
-        if (els.lyricsBox && els.btnLyrics) {
+        if (els.lyricsBox && els.btnLyricsLabel) {
             els.lyricsBox.hidden = true;
             els.lyricsBox.textContent = "";
             els.lyricsBox.dataset.loadedUri = "";
-            els.btnLyrics.textContent = "🎤 Show Lyrics";
+            els.btnLyricsLabel.textContent = t("host.show_lyrics");
         }
         if (!data.revealed) {
             if (els.roundResults) els.roundResults.innerHTML = "";
@@ -199,7 +219,9 @@
         if (isAutoRevealEnabled && !data.revealed) {
             startAutoRevealCountdown();
         } else {
-            els.btnAutoReveal.textContent = isAutoRevealEnabled ? "Auto Reveal: ON" : "Auto Reveal: OFF";
+            els.btnAutoReveal.textContent = isAutoRevealEnabled
+                ? t("host.auto_reveal_on")
+                : t("host.auto_reveal_off");
             els.btnAutoReveal.classList.toggle("active", isAutoRevealEnabled);
         }
         return true;
@@ -269,7 +291,6 @@
             if (data.scores) {
                 updateScoreboard(data.scores);
             }
-            // If majority skip advanced the song on the server, sync host UI + playback
             if (
                 typeof data.current_index === "number" &&
                 data.current_index !== currentSongData.internal_index
@@ -301,9 +322,8 @@
                 els.timeRemaining.textContent = `${minutes}:${seconds.toString().padStart(2, "0")}`;
             }
 
-            els.btnPlayPause.textContent = data.is_playing ? "⏸ Pause" : "▶ Play";
+            setPlayPauseButton(Boolean(data.is_playing));
 
-            // Wait for Spotify playback API to reflect a newly started track before auto-syncing
             if (Date.now() < transitionGraceUntil) {
                 return;
             }
@@ -327,8 +347,7 @@
     }
 
     async function togglePlayback() {
-        const isPlaying = els.btnPlayPause.textContent.includes("Pause");
-        const endpoint = isPlaying ? "/api/pause" : "/api/play";
+        const endpoint = isCurrentlyPlaying ? "/api/pause" : "/api/play";
         try {
             const res = await fetch(endpoint, { method: "POST" });
             const data = await res.json();
@@ -354,34 +373,22 @@
         clearAutoRevealTimer();
         els.playerBox.classList.add("visible");
         els.btnAutoReveal.textContent = isAutoRevealEnabled
-            ? "Auto Reveal: ON"
-            : "Auto Reveal: OFF";
+            ? t("host.auto_reveal_on")
+            : t("host.auto_reveal_off");
 
         try {
             const res = await fetch("/api/reveal", { method: "POST" });
             const data = await res.json();
-            if (data.title) {
-                els.songTitle.textContent = data.title;
-            }
-            if (data.artist) {
-                els.songArtist.textContent = data.artist;
-            }
+            if (data.title) els.songTitle.textContent = data.title;
+            if (data.artist) els.songArtist.textContent = data.artist;
             if ("image" in data) {
                 els.albumArt.hidden = false;
                 els.albumArt.src = data.image || PLACEHOLDER_ART;
             }
-            if (data.owner) {
-                els.playerName.textContent = data.owner;
-            }
-            if (data.round_results) {
-                renderRoundResults(data.round_results);
-            }
-            if (data.round_points) {
-                updateRoundDeltas(data.round_points);
-            }
-            if (data.scores) {
-                updateScoreboard(data.scores);
-            }
+            if (data.owner) els.playerName.textContent = data.owner;
+            if (data.round_results) renderRoundResults(data.round_results);
+            if (data.round_points) updateRoundDeltas(data.round_points);
+            if (data.scores) updateScoreboard(data.scores);
         } catch (err) {
             console.error("Error revealing round:", err);
         }
@@ -400,7 +407,7 @@
             startAutoRevealCountdown();
         } else {
             els.btnAutoReveal.classList.remove("active");
-            els.btnAutoReveal.textContent = "Auto Reveal: OFF";
+            els.btnAutoReveal.textContent = t("host.auto_reveal_off");
             clearAutoRevealTimer();
         }
     }
@@ -414,7 +421,7 @@
         }).catch(() => {});
 
         let timeLeft = autoRevealSeconds;
-        els.btnAutoReveal.textContent = `Auto Reveal: ${timeLeft}s`;
+        els.btnAutoReveal.textContent = t("host.auto_reveal_sec", { s: timeLeft });
         if (els.revealCountdown && els.revealCountdownSec) {
             els.revealCountdownSec.textContent = `${timeLeft}s`;
             els.revealCountdown.hidden = false;
@@ -426,7 +433,7 @@
                 clearAutoRevealTimer();
                 revealPlayer();
             } else {
-                els.btnAutoReveal.textContent = `Auto Reveal: ${timeLeft}s`;
+                els.btnAutoReveal.textContent = t("host.auto_reveal_sec", { s: timeLeft });
                 if (els.revealCountdown && els.revealCountdownSec) {
                     els.revealCountdownSec.textContent = `${timeLeft}s`;
                     els.revealCountdown.hidden = false;
@@ -493,7 +500,7 @@
             if (!deltaEl) continue;
             const pts = roundPoints[player] || 0;
             if (pts > 0) {
-                deltaEl.textContent = `+${pts}`;
+                deltaEl.textContent = `+${formatNumber(pts)}`;
                 deltaEl.hidden = false;
             } else {
                 deltaEl.textContent = "";
@@ -507,13 +514,15 @@
         for (const row of rows) {
             const player = row.dataset.player;
             if (player in scores) {
-                row.querySelector(".score-val").textContent = scores[player];
+                const valEl = row.querySelector(".score-val");
+                valEl.dataset.rawScore = String(scores[player]);
+                valEl.textContent = formatNumber(scores[player]);
             }
         }
 
         rows.sort((a, b) => {
-            const scoreA = parseInt(a.querySelector(".score-val").textContent, 10) || 0;
-            const scoreB = parseInt(b.querySelector(".score-val").textContent, 10) || 0;
+            const scoreA = parseInt(a.querySelector(".score-val").dataset.rawScore || "0", 10);
+            const scoreB = parseInt(b.querySelector(".score-val").dataset.rawScore || "0", 10);
             return scoreB - scoreA;
         });
 
@@ -531,30 +540,30 @@
         if (!els.lyricsBox || !currentSongData) return;
         if (!els.lyricsBox.hidden) {
             els.lyricsBox.hidden = true;
-            els.btnLyrics.textContent = "🎤 Show Lyrics";
+            if (els.btnLyricsLabel) els.btnLyricsLabel.textContent = t("host.show_lyrics");
             return;
         }
         if (els.lyricsBox.dataset.loadedUri === currentSongData.uri && els.lyricsBox.textContent) {
             els.lyricsBox.hidden = false;
-            els.btnLyrics.textContent = "🎤 Hide Lyrics";
+            if (els.btnLyricsLabel) els.btnLyricsLabel.textContent = t("host.hide_lyrics");
             return;
         }
         els.btnLyrics.disabled = true;
-        els.btnLyrics.textContent = "Loading lyrics...";
+        if (els.btnLyricsLabel) els.btnLyricsLabel.textContent = t("host.loading_lyrics");
         try {
             const res = await fetch("/api/lyrics");
             const data = await res.json();
             if (!res.ok) {
-                els.lyricsBox.textContent = data.error || "No lyrics found.";
+                els.lyricsBox.textContent = data.error || t("host.no_lyrics");
             } else {
                 els.lyricsBox.textContent = data.lyrics;
                 els.lyricsBox.dataset.loadedUri = currentSongData.uri;
             }
             els.lyricsBox.hidden = false;
-            els.btnLyrics.textContent = "🎤 Hide Lyrics";
+            if (els.btnLyricsLabel) els.btnLyricsLabel.textContent = t("host.hide_lyrics");
         } catch {
-            showToast("Failed to load lyrics.");
-            els.btnLyrics.textContent = "🎤 Show Lyrics";
+            showToast(t("host.no_lyrics"));
+            if (els.btnLyricsLabel) els.btnLyricsLabel.textContent = t("host.show_lyrics");
         } finally {
             els.btnLyrics.disabled = false;
         }
@@ -563,15 +572,17 @@
     els.btnCopyJoin?.addEventListener("click", async () => {
         const url = els.btnCopyJoin.dataset.joinUrl;
         if (!url) return;
+        const label = els.btnCopyJoin.querySelector("span");
         try {
             await navigator.clipboard.writeText(url);
-            const oldText = els.btnCopyJoin.textContent;
-            els.btnCopyJoin.textContent = "Copied!";
-            setTimeout(() => {
-                els.btnCopyJoin.textContent = oldText;
-            }, 1800);
+            if (label) {
+                label.textContent = t("host.copied");
+                setTimeout(() => {
+                    label.textContent = t("host.copy_link");
+                }, 1800);
+            }
         } catch {
-            showToast(`Join link: ${url}`);
+            showToast(url);
         }
     });
 
@@ -587,12 +598,9 @@
 
     document.addEventListener("keydown", (event) => {
         const helpModal = document.getElementById("help-modal");
-        if (helpModal && !helpModal.hidden) {
-            return;
-        }
-        if (["INPUT", "TEXTAREA", "BUTTON"].includes(document.activeElement?.tagName)) {
-            return;
-        }
+        if (helpModal && !helpModal.hidden) return;
+        if (["INPUT", "TEXTAREA", "BUTTON"].includes(document.activeElement?.tagName)) return;
+
         if (event.code === "Space") {
             event.preventDefault();
             revealPlayer();
@@ -605,6 +613,16 @@
         } else if (event.key === "ArrowLeft" && !els.btnPrev.disabled) {
             event.preventDefault();
             previousSong();
+        }
+    });
+
+    onChange(() => {
+        setPlayPauseButton(isCurrentlyPlaying);
+        if (currentSongData && els.songCounterText) {
+            els.songCounterText.textContent = t("host.song_of", {
+                i: currentSongData.index,
+                total: currentSongData.total,
+            });
         }
     });
 

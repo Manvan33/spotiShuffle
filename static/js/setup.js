@@ -1,4 +1,5 @@
 (() => {
+    const { t } = window.SpotiI18n;
     const container = document.getElementById("players-container");
     const addBtn = document.getElementById("btn-add-player");
     const form = document.getElementById("setup-form");
@@ -56,13 +57,15 @@
         const nameInput = document.createElement("input");
         nameInput.type = "text";
         nameInput.name = "player_name";
-        nameInput.placeholder = "Player Name";
+        nameInput.placeholder = t("setup.player_placeholder");
+        nameInput.setAttribute("data-i18n-placeholder", "setup.player_placeholder");
         nameInput.value = name;
 
         const linkInput = document.createElement("input");
         linkInput.type = "url";
         linkInput.name = "playlist_link";
-        linkInput.placeholder = "Spotify Playlist Link";
+        linkInput.placeholder = t("setup.playlist_placeholder");
+        linkInput.setAttribute("data-i18n-placeholder", "setup.playlist_placeholder");
         linkInput.value = link;
 
         const removeBtn = document.createElement("button");
@@ -140,7 +143,7 @@
 
         const players = collectPlayers();
         if (players.length === 0) {
-            showError("Please add at least one player with a valid Spotify playlist link.");
+            showError(t("setup.err_no_player"));
             return;
         }
 
@@ -149,11 +152,11 @@
         const selectedSongMode =
             form.querySelector('input[name="song_mode"]:checked')?.value || "title_only";
         if (!guessOwner && !guessSong) {
-            showError("Select at least one game mode (Guess Playlist Owner or Guess Song).");
+            showError(t("setup.err_no_mode"));
             return;
         }
 
-        setProgress(5, "Starting...", `Preparing ${players.length} playlist(s)...`);
+        setProgress(5, t("setup.starting"), t("setup.preparing", { n: players.length }));
         overlay.classList.add("visible");
 
         try {

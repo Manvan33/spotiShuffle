@@ -7,17 +7,28 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
 <body class="player-page" data-initial-room="{{ initial_room_code }}">
+    <div id="ambient-backdrop" class="ambient-backdrop" aria-hidden="true"></div>
+
     <header class="player-header">
         <span class="brand-title">SpotiShuffle</span>
-        <span id="player-badge" class="room-pill" hidden></span>
+        <div class="player-header-right">
+            <div class="lang-switch lang-switch-sm" role="group" aria-label="Language">
+                <button type="button" data-lang="fr">FR</button>
+                <button type="button" data-lang="en">EN</button>
+            </div>
+            <button type="button" id="player-badge" class="room-pill room-pill-btn icon-btn" hidden title="Change room / player">
+                <span id="player-badge-text"></span>
+                <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            </button>
+        </div>
     </header>
 
     <div id="player-error" class="flash flash-error" hidden></div>
 
     <!-- Step 1: Join Room & Claim Seat -->
     <main id="join-screen" class="card player-card">
-        <h2>Join a Game</h2>
-        <p class="muted-text">Enter the 4-letter room code shown on the host screen.</p>
+        <h2 data-i18n="play.join_title">Join a Game</h2>
+        <p class="muted-text" data-i18n="play.join_hint">Enter the 4-letter room code shown on the host screen.</p>
 
         <form id="room-lookup-form" class="room-code-form">
             <input
@@ -30,11 +41,11 @@
                 value="{{ initial_room_code }}"
                 required
             >
-            <button type="submit">Find Room</button>
+            <button type="submit" data-i18n="play.find_room">Find Room</button>
         </form>
 
         <div id="seat-picker" hidden>
-            <h3>Who are you?</h3>
+            <h3 data-i18n="play.who_are_you">Who are you?</h3>
             <div id="seat-list" class="choice-grid"></div>
         </div>
     </main>
@@ -42,71 +53,108 @@
     <!-- Step 2: Active Round -->
     <main id="play-screen" class="card player-card" hidden>
         <div class="round-meta">
-            <span>Song <strong id="p-index">1</strong> / <span id="p-total">1</span></span>
-            <span class="my-score-pill"><strong id="p-score">0</strong> pts</span>
+            <span><span data-i18n="play.song_counter">Song</span> <strong id="p-index">1</strong> / <span id="p-total">1</span></span>
+            <span class="my-score-pill"><strong id="p-score">0</strong> <span data-i18n="play.pts">pts</span></span>
         </div>
 
         <div id="p-reveal-timer" class="mobile-reveal-countdown" hidden>
-            <div class="mobile-reveal-label">&#x23F1; Reveal in <strong id="p-reveal-sec">30s</strong></div>
+            <div class="mobile-reveal-label">
+                <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span data-i18n="play.reveal_in">Reveal in</span> <strong id="p-reveal-sec">30s</strong>
+            </div>
             <div class="mobile-reveal-bar-track">
                 <div id="p-reveal-bar" class="mobile-reveal-bar-fill"></div>
             </div>
         </div>
 
-        <img id="p-album-art" class="mobile-art" src="" alt="Album Art">
-        <h2 id="p-song-title" class="mobile-title">Song Title</h2>
-        <h3 id="p-song-artist" class="mobile-artist">Artist</h3>
-
-        <!-- Mode: Guess Song Title / Combined (4 choices) -->
-        <div id="p-song-guess-section" class="guess-block" hidden>
-            <p id="p-song-prompt" class="vote-prompt">Which song is playing?</p>
-            <div id="p-song-choices" class="choice-grid"></div>
+        <!-- Compact Track Header (horizontal after reveal, hidden cover before reveal in blind test) -->
+        <div id="p-track-header" class="track-header">
+            <img id="p-album-art" class="mobile-art" src="" alt="Album Art" hidden>
+            <div class="track-header-info">
+                <h2 id="p-song-title" class="mobile-title">Song Title</h2>
+                <h3 id="p-song-artist" class="mobile-artist">Artist</h3>
+                <div id="p-song-owner" class="mobile-owner" hidden></div>
+            </div>
         </div>
 
-        <!-- Mode: Guess Artist (4 choices) -->
-        <div id="p-artist-guess-section" class="guess-block" hidden>
-            <p class="vote-prompt">Who is the artist?</p>
-            <div id="p-artist-choices" class="choice-grid"></div>
+        <!-- Post-reveal score banner + compact summary chips (no scroll!) -->
+        <div id="p-reveal-banner" class="reveal-banner" hidden>
+            <div id="p-reveal-headline" class="reveal-headline"></div>
+            <div id="p-summary-chips" class="summary-chips"></div>
+            <button type="button" id="btn-toggle-choices" class="link-btn" hidden>
+                <span id="btn-toggle-choices-label" data-i18n="play.show_choices">Show choices</span>
+            </button>
         </div>
 
-        <!-- Mode: Guess Playlist Owner -->
-        <div id="p-owner-guess-section" class="guess-block" hidden>
-            <p class="vote-prompt">Who added this song?</p>
-            <div id="p-choices" class="choice-grid"></div>
+        <!-- Guessing Grids (visible before reveal, collapsible after reveal) -->
+        <div id="p-grids-wrapper">
+            <div id="p-song-guess-section" class="guess-block" hidden>
+                <p class="vote-prompt">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                    <span id="p-song-prompt" data-i18n="play.which_song">Which song is playing?</span>
+                </p>
+                <div id="p-song-choices" class="choice-grid"></div>
+            </div>
+
+            <div id="p-artist-guess-section" class="guess-block" hidden>
+                <p class="vote-prompt">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+                    <span data-i18n="play.which_artist">Who is the artist?</span>
+                </p>
+                <div id="p-artist-choices" class="choice-grid"></div>
+            </div>
+
+            <div id="p-owner-guess-section" class="guess-block" hidden>
+                <p class="vote-prompt">
+                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                    <span data-i18n="play.who_added">Who added this song?</span>
+                </p>
+                <div id="p-choices" class="choice-grid"></div>
+            </div>
         </div>
 
         <p id="p-vote-status" class="vote-status-text" hidden></p>
 
-        <div id="p-skip-section" class="skip-action" hidden>
-            <button type="button" id="btn-vote-skip" class="secondary skip-btn">
-                &#x23ED; Vote Skip (0/1)
-            </button>
-        </div>
-
-        <div id="p-reveal-banner" class="reveal-banner" hidden>
-            <div id="p-reveal-headline" class="reveal-headline"></div>
-            <div id="p-reveal-sub" class="reveal-sub"></div>
-        </div>
-
-        <div id="p-lyrics-section" class="lyrics-actions" hidden>
-            <button type="button" id="btn-p-lyrics" class="secondary lyrics-btn">&#x1F3A4; Show Lyrics</button>
-            <pre id="p-lyrics-box" class="lyrics-box" hidden></pre>
-        </div>
-
         <div id="p-leaderboard-box" class="mobile-leaderboard" hidden>
-            <h3>Leaderboard</h3>
+            <h3 data-i18n="play.leaderboard">Leaderboard</h3>
             <div id="p-leaderboard"></div>
         </div>
     </main>
 
+    <!-- Sticky Bottom Action Bar (after Reveal, thumb-friendly) -->
+    <div id="p-bottom-bar" class="sticky-bottom-bar" hidden>
+        <div class="sticky-bottom-inner">
+            <button type="button" id="btn-vote-skip" class="skip-btn-primary icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="5" width="2.5" height="14" rx="1"/></svg>
+                <span id="btn-vote-skip-label">Vote Skip (0/1)</span>
+            </button>
+            <button type="button" id="btn-p-lyrics" class="secondary lyrics-bar-btn icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h7"/><circle cx="17.5" cy="17.5" r="2.5"/><path d="M20 17.5V10"/></svg>
+                <span data-i18n="play.lyrics">Lyrics</span>
+            </button>
+        </div>
+    </div>
+
+    <!-- Lyrics Bottom-Sheet Modal -->
+    <div id="lyrics-modal" class="modal-backdrop modal-sheet" role="dialog" aria-modal="true" aria-labelledby="lyrics-modal-title" hidden>
+        <div class="modal-dialog modal-dialog-sheet">
+            <div class="modal-header">
+                <h2 id="lyrics-modal-title" data-i18n="play.lyrics_title">Lyrics</h2>
+                <button type="button" id="btn-close-lyrics" class="modal-close" aria-label="Close lyrics">&times;</button>
+            </div>
+            <pre id="p-lyrics-box" class="lyrics-box lyrics-box-sheet"></pre>
+        </div>
+    </div>
+
     <!-- Step 3: Game Over -->
     <main id="play-finished-screen" class="card player-card" hidden>
-        <h2>Game Over!</h2>
-        <p class="muted-text">Final Standings</p>
+        <h2 data-i18n="host.game_over">Game Over!</h2>
+        <p class="muted-text" data-i18n="play.final_standings">Final Standings</p>
         <div id="p-final-leaderboard" class="mobile-leaderboard"></div>
-        <button type="button" id="btn-rejoin-new" style="margin-top: 20px; width: 100%;">Join Another Game</button>
+        <button type="button" id="btn-rejoin-new" style="margin-top: 20px; width: 100%;" data-i18n="play.join_another">Join Another Game</button>
     </main>
 
+    <script src="{{ url_for('static', filename='js/i18n.js') }}"></script>
     <script src="{{ url_for('static', filename='js/play.js') }}"></script>
 </body>
 </html>

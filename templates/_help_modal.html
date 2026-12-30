@@ -1,44 +1,44 @@
 <div id="help-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="help-modal-title" hidden>
     <div class="modal-dialog">
         <div class="modal-header">
-            <h2 id="help-modal-title">How to Play SpotiShuffle</h2>
+            <h2 id="help-modal-title" data-i18n="help.title">How to Play SpotiShuffle</h2>
             <button type="button" id="btn-close-help" class="modal-close" aria-label="Close help">&times;</button>
         </div>
 
         <div class="modal-body">
             <section class="help-section">
-                <h3>1. Prepare Spotify</h3>
-                <p>Open <strong>Spotify</strong> on any device (desktop, phone, or web player) and make sure it is active. A Spotify Premium account is required for playback control.</p>
+                <h3 data-i18n="help.s1_title">1. Prepare Spotify</h3>
+                <p data-i18n="help.s1_body">Open Spotify on any device (desktop, phone, or web player) and make sure it is active. A Spotify Premium account is required for playback control.</p>
             </section>
 
             <section class="help-section">
-                <h3>2. Add Players &amp; Playlists</h3>
-                <p>On the setup screen, enter each player's name and paste a Spotify playlist link. Use <strong>+ Add Player</strong> or <strong>&times;</strong> to adjust the list. Your players are automatically remembered for next time.</p>
+                <h3 data-i18n="help.s2_title">2. Add Players &amp; Playlists</h3>
+                <p data-i18n="help.s2_body">Enter each player's name and paste a public Spotify playlist link. Use + Add Player or &times; to edit the list. Players are remembered automatically.</p>
             </section>
 
             <section class="help-section">
-                <h3>3. Multiplayer Voting &amp; Speed Scoring</h3>
+                <h3 data-i18n="help.s3_title">3. Multiplayer Voting &amp; Speed Scoring</h3>
                 <ul>
-                    <li>Players scan the <strong>QR code</strong> (or open <code>/join</code> with the 4-letter room code) and pick their name on their phone.</li>
-                    <li>Each round, everyone gets <strong>one locked-in vote</strong> to guess who added the song.</li>
-                    <li>Faster correct answers earn more points (up to <strong>1000 pts</strong>, Kahoot-style) when the host clicks <strong>? Reveal</strong>.</li>
-                    <li>The host can also manually adjust scores (<code>+100</code> / <code>-100</code>) at any time.</li>
+                    <li data-i18n="help.s3_li1">Players scan the QR code (or open /join with the 4-letter room code) and pick their name on their phone.</li>
+                    <li data-i18n="help.s3_li2">Each round, everyone gets one locked-in vote per active challenge.</li>
+                    <li data-i18n="help.s3_li3">Faster correct answers earn more points (up to 1000 pts per challenge) when the host clicks Reveal.</li>
+                    <li data-i18n="help.s3_li4">After Reveal, players can view lyrics or vote to skip to the next track.</li>
                 </ul>
             </section>
 
             <section class="help-section">
-                <h3>4. Keyboard Shortcuts (Game)</h3>
+                <h3 data-i18n="help.s4_title">4. Keyboard Shortcuts (Host)</h3>
                 <ul class="shortcut-list">
-                    <li><kbd>Space</kbd> Reveal who added the song</li>
-                    <li><kbd>P</kbd> Play / Pause</li>
-                    <li><kbd>&larr;</kbd> / <kbd>&rarr;</kbd> Previous / Next song</li>
-                    <li><kbd>Esc</kbd> Close this help window</li>
+                    <li><kbd>Space</kbd> <span data-i18n="help.sc_space">Reveal the answer</span></li>
+                    <li><kbd>P</kbd> <span data-i18n="help.sc_p">Play / Pause</span></li>
+                    <li><kbd>&larr;</kbd> / <kbd>&rarr;</kbd> <span data-i18n="help.sc_arrows">Previous / Next song</span></li>
+                    <li><kbd>Esc</kbd> <span data-i18n="help.sc_esc">Close this help window</span></li>
                 </ul>
             </section>
         </div>
 
         <div class="modal-footer">
-            <button type="button" id="btn-help-got-it">Got it!</button>
+            <button type="button" id="btn-help-got-it" data-i18n="help.got_it">Got it!</button>
         </div>
     </div>
 </div>

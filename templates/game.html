@@ -10,10 +10,17 @@
     <div class="page-header">
         <h1>SpotiShuffle</h1>
         <div class="header-actions">
-            <span class="room-pill" title="Active Game Mode">Mode: <strong>{{ mode_label }}</strong></span>
-            <span class="room-pill" title="Room Code">Room: <strong>{{ room_code }}</strong></span>
-            <button type="button" id="btn-open-help" class="secondary">? Help</button>
-            <a href="{{ url_for('index') }}"><button type="button" class="secondary">New Setup</button></a>
+            <span class="room-pill" title="Active Game Mode"><span data-i18n="host.mode">Mode</span>: <strong>{{ mode_label }}</strong></span>
+            <span class="room-pill" title="Room Code"><span data-i18n="host.room">Room</span>: <strong>{{ room_code }}</strong></span>
+            <div class="lang-switch" role="group" aria-label="Language">
+                <button type="button" data-lang="fr">FR</button>
+                <button type="button" data-lang="en">EN</button>
+            </div>
+            <button type="button" id="btn-open-help" class="secondary icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                <span data-i18n="setup.help">Help</span>
+            </button>
+            <a href="{{ url_for('index') }}"><button type="button" class="secondary" data-i18n="host.new_setup">New Setup</button></a>
         </div>
     </div>
 
@@ -33,18 +40,20 @@
         <!-- Left Column: Scoreboard + Join Room -->
         <div class="column">
             <div class="card scoreboard">
-                <h2>Scoreboard</h2>
+                <h2 data-i18n="host.scoreboard">Scoreboard</h2>
                 <div id="scoreboard-list">
                     {% for player in players %}
                     <div class="score-row" data-player="{{ player }}">
                         <span class="score-name">
                             <span class="status-dot" title="Not joined yet"></span>
                             <span class="player-label">{{ player }}</span>
-                            <span class="vote-badge" hidden title="Vote locked in">&#x2713;</span>
+                            <span class="vote-badge" hidden title="Vote locked in">
+                                <svg class="ico ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                            </span>
                         </span>
                         <span class="score-right">
                             <span class="score-delta" hidden></span>
-                            <span class="score-val">0</span>
+                            <span class="score-val" data-raw-score="0">0</span>
                         </span>
                     </div>
                     {% endfor %}
@@ -52,12 +61,13 @@
             </div>
 
             <div class="card join-card">
-                <h2>Join on Phone</h2>
+                <h2 data-i18n="host.join_phone">Join on Phone</h2>
                 <div class="room-code-display">{{ room_code }}</div>
                 <img class="qr-image" src="{{ url_for('api_qr_svg') }}" alt="QR code to join room {{ room_code }}">
-                <div id="joined-summary" class="joined-summary">0 / {{ players|length }} joined</div>
-                <button type="button" id="btn-copy-join" class="secondary copy-join-btn" data-join-url="{{ join_url }}">
-                    Copy Join Link
+                <div id="joined-summary" class="joined-summary">0 / {{ players|length }}</div>
+                <button type="button" id="btn-copy-join" class="secondary copy-join-btn icon-btn" data-join-url="{{ join_url }}">
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span data-i18n="host.copy_link">Copy Join Link</span>
                 </button>
             </div>
         </div>
@@ -65,7 +75,7 @@
         <!-- Center Column: Game -->
         <div class="column column-main">
             <div id="game-container" class="card" data-auto-reveal-seconds="{{ auto_reveal_seconds }}">
-                <div id="loading">Loading...</div>
+                <div id="loading" data-i18n="host.loading">Loading...</div>
 
                 <div id="song-content" style="display: none;">
                     <img id="album-art" src="" alt="Album Art">
@@ -73,50 +83,66 @@
                     <h3 id="song-artist">Artist</h3>
                     <div id="time-remaining" class="time-remaining">--:--</div>
                     <div id="reveal-countdown" class="reveal-countdown" hidden>
-                        Reveal in <strong id="reveal-countdown-sec">30s</strong>
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                        <span data-i18n="host.reveal_in">Reveal in</span> <strong id="reveal-countdown-sec">30s</strong>
                     </div>
 
                     <div id="votes-status" class="votes-status" hidden>
-                        Votes: <strong id="votes-count">0 / 0</strong>
-                        <span id="skip-votes-badge" hidden> &middot; Skip: <strong id="skip-votes-count">0 / 0</strong></span>
+                        <span data-i18n="host.votes">Votes</span>: <strong id="votes-count">0 / 0</strong>
+                        <span id="skip-votes-badge" hidden> &middot; <span data-i18n="host.skip">Skip</span>: <strong id="skip-votes-count">0 / 0</strong></span>
                     </div>
 
                     <div id="player-box" class="player-reveal">
-                        Added by:
+                        <span data-i18n="host.added_by">Added by:</span>
                         <div id="player-name" class="player-name">Player Name</div>
                         <div id="round-results" class="round-results"></div>
                         <div class="lyrics-actions">
-                            <button type="button" id="btn-lyrics" class="secondary lyrics-btn">&#x1F3A4; Show Lyrics</button>
+                            <button type="button" id="btn-lyrics" class="secondary lyrics-btn icon-btn">
+                                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h7"/><circle cx="17.5" cy="17.5" r="2.5"/><path d="M20 17.5V10"/></svg>
+                                <span id="btn-lyrics-label" data-i18n="host.show_lyrics">Show Lyrics</span>
+                            </button>
                         </div>
                         <pre id="lyrics-box" class="lyrics-box" hidden></pre>
                     </div>
 
                     <div class="controls">
-                        <button type="button" id="btn-prev" class="secondary" disabled>&#x23EE; Prev</button>
-                        <button type="button" id="btn-play-pause">&#x25B6; Play</button>
-                        <button type="button" id="btn-reveal" class="secondary">? Reveal</button>
-                        <button type="button" id="btn-auto-reveal" class="secondary">Auto Reveal: OFF</button>
-                        <button type="button" id="btn-next" class="secondary">Next &#x23ED;</button>
+                        <button type="button" id="btn-prev" class="secondary icon-btn" disabled>
+                            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="5" width="2.5" height="14" rx="1"/></svg>
+                            <span data-i18n="host.prev">Prev</span>
+                        </button>
+                        <button type="button" id="btn-play-pause" class="icon-btn">
+                            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                            <span data-i18n="host.play">Play</span>
+                        </button>
+                        <button type="button" id="btn-reveal" class="secondary icon-btn">
+                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                            <span data-i18n="host.reveal">Reveal</span>
+                        </button>
+                        <button type="button" id="btn-auto-reveal" class="secondary" data-i18n="host.auto_reveal_off">Auto Reveal: OFF</button>
+                        <button type="button" id="btn-next" class="secondary icon-btn">
+                            <span data-i18n="host.next">Next</span>
+                            <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="5" width="2.5" height="14" rx="1"/></svg>
+                        </button>
                     </div>
-                    <div class="song-counter">
+                    <div id="song-counter-text" class="song-counter">
                         Song <span id="current-index">0</span> of <span id="total-songs">0</span>
                     </div>
-                    <div class="shortcuts-hint">
+                    <div class="shortcuts-hint" data-i18n="host.shortcuts">
                         Shortcuts: Space (Reveal) &middot; P (Play/Pause) &middot; &larr;/&rarr; (Prev/Next)
                     </div>
                 </div>
 
                 <div id="finished-content" style="display: none;">
-                    <h2>Game Over!</h2>
-                    <p>All songs have been played.</p>
-                    <a href="{{ url_for('index') }}"><button type="button">Start New Game</button></a>
+                    <h2 data-i18n="host.game_over">Game Over!</h2>
+                    <p data-i18n="host.all_played">All songs have been played.</p>
+                    <a href="{{ url_for('index') }}"><button type="button" data-i18n="host.start_new">Start New Game</button></a>
                 </div>
             </div>
         </div>
 
         <!-- Right Column: Manual Score Adjustment -->
         <div class="column card" id="award-points">
-            <h2>Adjust Score</h2>
+            <h2 data-i18n="host.adjust_score">Adjust Score</h2>
             {% for player in players %}
             <div class="point-row">
                 <button type="button" class="point-btn small" data-player="{{ player }}" data-delta="-100">-100</button>
@@ -128,6 +154,7 @@
 
     {% include "_help_modal.html" %}
 
+    <script src="{{ url_for('static', filename='js/i18n.js') }}"></script>
     <script src="{{ url_for('static', filename='js/help.js') }}"></script>
     <script src="{{ url_for('static', filename='js/game.js') }}"></script>
 </body>
