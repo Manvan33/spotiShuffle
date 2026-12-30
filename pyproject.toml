@@ -1,11 +1,16 @@
 [project]
 name = "spotishuffle"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "Spotify playlist shuffle & blind-test party game with a Flask web UI and CLI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "flask>=3.1.2",
     "python-dotenv>=1.2.1",
+    "segno>=1.6.6",
     "spotipy>=2.25.2",
 ]
+
+[project.scripts]
+spotishuffle = "spotishuffle.web:main"
+spotishuffle-cli = "spotishuffle.cli:main"

@@ -4,407 +4,131 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SpotiShuffle - Game</title>
-    <style>
-        body { font-family: sans-serif; max-width: 1200px; margin: 0 auto; padding: 20px; background-color: #121212; color: white; text-align: center; }
-        .container { display: flex; gap: 20px; align-items: flex-start; justify-content: center; }
-        .column { flex: 1; }
-        .card { background-color: #282828; padding: 20px; border-radius: 8px; }
-        
-        /* Scoreboard */
-        .scoreboard { text-align: left; }
-        .score-row { display: flex; justify-content: space-between; padding: 10px; border-bottom: 1px solid #3e3e3e; }
-        .score-name { font-weight: bold; }
-        .score-val { color: #1DB954; font-weight: bold; }
-
-        /* Point Buttons */
-        .point-row { display: flex; gap: 5px; margin-bottom: 10px; }
-        .point-btn { display: block; width: 100%; background-color: #282828; border: 1px solid #1DB954; color: #1DB954; }
-        .point-btn:hover { background-color: #1DB954; color: white; }
-        .point-btn.small { width: 40px; flex-shrink: 0; color: #ff5555; border-color: #ff5555; }
-        .point-btn.small:hover { background-color: #ff5555; color: white; }
-
-        img { width: 300px; height: 300px; object-fit: cover; border-radius: 4px; margin-bottom: 20px; box-shadow: 0 4px 60px rgba(0,0,0,0.5); }
-        h2 { margin: 10px 0; }
-        h3 { color: #b3b3b3; margin: 5px 0 20px 0; }
-        .player-reveal { margin: 20px 0; padding: 15px; background-color: #181818; border-radius: 4px; display: none; }
-        .player-reveal.visible { display: block; animation: fadeIn 0.5s; }
-        .player-name { font-size: 1.5em; color: #1DB954; font-weight: bold; }
-        
-        .controls { display: flex; gap: 10px; justify-content: center; margin-top: 20px; }
-        button { padding: 12px 24px; background-color: #1DB954; color: white; border: none; border-radius: 30px; cursor: pointer; font-weight: bold; font-size: 1em; transition: transform 0.1s; }
-        button:hover { background-color: #1ed760; transform: scale(1.05); }
-        button.secondary { background-color: #535353; }
-        button.secondary:hover { background-color: #606060; }
-        button.active { background-color: #1DB954; color: white; border: 2px solid white; }
-        
-        @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-    </style>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
-<body>
-    <h1>SpotiShuffle</h1>
-    
+<body class="game-page">
+    <div class="page-header">
+        <h1>SpotiShuffle</h1>
+        <div class="header-actions">
+            <span class="room-pill" title="Active Game Mode">Mode: <strong>{{ mode_label }}</strong></span>
+            <span class="room-pill" title="Room Code">Room: <strong>{{ room_code }}</strong></span>
+            <button type="button" id="btn-open-help" class="secondary">? Help</button>
+            <a href="{{ url_for('index') }}"><button type="button" class="secondary">New Setup</button></a>
+        </div>
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-list">
+            {% for category, message in messages %}
+            <div class="flash flash-{{ category }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+
+    <div id="toast-banner" role="alert"></div>
+
     <div class="container">
-        <!-- Left Column: Scoreboard -->
-        <div class="column card scoreboard">
-            <h2>Scoreboard</h2>
-            <div id="scoreboard-list">
-                {% for player in players %}
-                <div class="score-row">
-                    <span class="score-name">{{ player }}</span>
-                    <span class="score-val" id="score-{{ player }}">0</span>
+        <!-- Left Column: Scoreboard + Join Room -->
+        <div class="column">
+            <div class="card scoreboard">
+                <h2>Scoreboard</h2>
+                <div id="scoreboard-list">
+                    {% for player in players %}
+                    <div class="score-row" data-player="{{ player }}">
+                        <span class="score-name">
+                            <span class="status-dot" title="Not joined yet"></span>
+                            <span class="player-label">{{ player }}</span>
+                            <span class="vote-badge" hidden title="Vote locked in">&#x2713;</span>
+                        </span>
+                        <span class="score-right">
+                            <span class="score-delta" hidden></span>
+                            <span class="score-val">0</span>
+                        </span>
+                    </div>
+                    {% endfor %}
                 </div>
-                {% endfor %}
+            </div>
+
+            <div class="card join-card">
+                <h2>Join on Phone</h2>
+                <div class="room-code-display">{{ room_code }}</div>
+                <img class="qr-image" src="{{ url_for('api_qr_svg') }}" alt="QR code to join room {{ room_code }}">
+                <div id="joined-summary" class="joined-summary">0 / {{ players|length }} joined</div>
+                <button type="button" id="btn-copy-join" class="secondary copy-join-btn" data-join-url="{{ join_url }}">
+                    Copy Join Link
+                </button>
             </div>
         </div>
 
         <!-- Center Column: Game -->
-        <div class="column" style="flex: 2;">
-            <div id="game-container" class="card">
+        <div class="column column-main">
+            <div id="game-container" class="card" data-auto-reveal-seconds="{{ auto_reveal_seconds }}">
                 <div id="loading">Loading...</div>
-                
+
                 <div id="song-content" style="display: none;">
                     <img id="album-art" src="" alt="Album Art">
                     <h2 id="song-title">Song Title</h2>
                     <h3 id="song-artist">Artist</h3>
-                    <div id="time-remaining" style="margin-bottom: 20px; font-family: monospace; font-size: 1.2em; color: #b3b3b3;">--:--</div>
-                    
+                    <div id="time-remaining" class="time-remaining">--:--</div>
+                    <div id="reveal-countdown" class="reveal-countdown" hidden>
+                        Reveal in <strong id="reveal-countdown-sec">30s</strong>
+                    </div>
+
+                    <div id="votes-status" class="votes-status" hidden>
+                        Votes: <strong id="votes-count">0 / 0</strong>
+                        <span id="skip-votes-badge" hidden> &middot; Skip: <strong id="skip-votes-count">0 / 0</strong></span>
+                    </div>
+
                     <div id="player-box" class="player-reveal">
-                        Added by: <div id="player-name" class="player-name">Player Name</div>
+                        Added by:
+                        <div id="player-name" class="player-name">Player Name</div>
+                        <div id="round-results" class="round-results"></div>
+                        <div class="lyrics-actions">
+                            <button type="button" id="btn-lyrics" class="secondary lyrics-btn">&#x1F3A4; Show Lyrics</button>
+                        </div>
+                        <pre id="lyrics-box" class="lyrics-box" hidden></pre>
                     </div>
 
                     <div class="controls">
-                        <button id="btn-play-pause" onclick="togglePlayback()">▶ Play</button>
-                        <button class="secondary" onclick="revealPlayer()">? Reveal</button>
-                        <button class="secondary" id="btn-auto-reveal" onclick="toggleAutoReveal()">Auto Reveal: OFF</button>
-                        <button class="secondary" onclick="nextSong()">Next ⏭</button>
+                        <button type="button" id="btn-prev" class="secondary" disabled>&#x23EE; Prev</button>
+                        <button type="button" id="btn-play-pause">&#x25B6; Play</button>
+                        <button type="button" id="btn-reveal" class="secondary">? Reveal</button>
+                        <button type="button" id="btn-auto-reveal" class="secondary">Auto Reveal: OFF</button>
+                        <button type="button" id="btn-next" class="secondary">Next &#x23ED;</button>
                     </div>
-                    <div style="margin-top: 10px; color: #535353; font-size: 0.8em;">
+                    <div class="song-counter">
                         Song <span id="current-index">0</span> of <span id="total-songs">0</span>
+                    </div>
+                    <div class="shortcuts-hint">
+                        Shortcuts: Space (Reveal) &middot; P (Play/Pause) &middot; &larr;/&rarr; (Prev/Next)
                     </div>
                 </div>
 
                 <div id="finished-content" style="display: none;">
                     <h2>Game Over!</h2>
                     <p>All songs have been played.</p>
-                    <a href="/"><button>Start New Game</button></a>
+                    <a href="{{ url_for('index') }}"><button type="button">Start New Game</button></a>
                 </div>
             </div>
         </div>
 
-        <!-- Right Column: Add Points -->
-        <div class="column card">
-            <h2>Award Point</h2>
+        <!-- Right Column: Manual Score Adjustment -->
+        <div class="column card" id="award-points">
+            <h2>Adjust Score</h2>
             {% for player in players %}
             <div class="point-row">
-                <button class="point-btn small" onclick="updateScore('{{ player }}', -1)">-</button>
-                <button class="point-btn" onclick="updateScore('{{ player }}', 1)">+1 {{ player }}</button>
+                <button type="button" class="point-btn small" data-player="{{ player }}" data-delta="-100">-100</button>
+                <button type="button" class="point-btn" data-player="{{ player }}" data-delta="100">+100 {{ player }}</button>
             </div>
             {% endfor %}
         </div>
     </div>
 
-    <script>
-        let currentSongData = null;
-        let autoSkipTimer = null;
-        let revealInterval = null;
-        let isAutoRevealEnabled = false;
-        let pollInterval = null;
-        let hasStartedPlaying = false;
-        let isJumping = false;
+    {% include "_help_modal.html" %}
 
-        async function loadCurrentSong() {
-            if (autoSkipTimer) clearTimeout(autoSkipTimer);
-            if (revealInterval) clearInterval(revealInterval);
-            
-            const btn = document.getElementById('btn-auto-reveal');
-            if (btn) {
-                if (isAutoRevealEnabled) {
-                    startAutoRevealCountdown();
-                } else {
-                    btn.innerText = "Auto Reveal: OFF";
-                    btn.classList.remove('active');
-                }
-                btn.disabled = false;
-            }
-            
-            const response = await fetch('/api/current');
-            const data = await response.json();
-            
-            document.getElementById('loading').style.display = 'none';
-            
-            if (data.finished) {
-                document.getElementById('song-content').style.display = 'none';
-                document.getElementById('finished-content').style.display = 'block';
-                return;
-            }
-
-            currentSongData = data;
-            
-            document.getElementById('song-content').style.display = 'block';
-            document.getElementById('finished-content').style.display = 'none';
-            
-            document.getElementById('song-title').textContent = data.title;
-            document.getElementById('song-artist').textContent = data.artist;
-            document.getElementById('album-art').src = data.image || 'https://via.placeholder.com/300';
-            document.getElementById('player-name').textContent = data.player;
-            document.getElementById('current-index').textContent = data.index;
-            document.getElementById('total-songs').textContent = data.total;
-            
-            // Reset state
-            document.getElementById('player-box').classList.remove('visible');
-
-            // Auto play
-            playSong();
-            
-            // Start polling
-            if (!pollInterval) pollInterval = setInterval(checkPlaybackStatus, 1000);
-        }
-
-        async function jumpToSong(index) {
-            if (isJumping) return;
-            isJumping = true;
-            console.log("Jumping to song index:", index);
-            
-            try {
-                if (autoSkipTimer) clearTimeout(autoSkipTimer);
-                
-                const response = await fetch('/api/jump', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ index: index })
-                });
-                const data = await response.json();
-                
-                if (data.finished) {
-                    document.getElementById('song-content').style.display = 'none';
-                    document.getElementById('finished-content').style.display = 'block';
-                    return;
-                }
-
-                currentSongData = data;
-                
-                document.getElementById('song-title').textContent = data.title;
-                document.getElementById('song-artist').textContent = data.artist;
-                document.getElementById('album-art').src = data.image || 'https://via.placeholder.com/300';
-                document.getElementById('player-name').textContent = data.player;
-                document.getElementById('current-index').textContent = data.index;
-                document.getElementById('total-songs').textContent = data.total;
-                
-                document.getElementById('player-box').classList.remove('visible');
-                
-                if (isAutoRevealEnabled) {
-                    startAutoRevealCountdown();
-                } else {
-                    const btn = document.getElementById('btn-auto-reveal');
-                    if (btn) {
-                        btn.innerText = "Auto Reveal: OFF";
-                        btn.classList.remove('active');
-                    }
-                }
-            } catch (e) {
-                console.error("Error jumping to song:", e);
-            } finally {
-                isJumping = false;
-            }
-        }
-
-        async function checkPlaybackStatus() {
-            if (!currentSongData || isJumping) return;
-
-            try {
-                const res = await fetch('/api/status');
-                const data = await res.json();
-
-                if (data.error) return;
-
-                // Update Time Remaining
-                if (data.duration_ms > 0) {
-                    const remainingMs = Math.max(0, data.duration_ms - data.progress_ms);
-                    const seconds = Math.floor((remainingMs / 1000) % 60);
-                    const minutes = Math.floor((remainingMs / 1000) / 60);
-                    document.getElementById('time-remaining').textContent = 
-                        `${minutes}:${seconds.toString().padStart(2, '0')}`;
-                }
-
-                // Update Play/Pause button
-                const playBtn = document.getElementById('btn-play-pause');
-                if (playBtn) {
-                    if (data.is_playing) {
-                        playBtn.textContent = "⏸ Pause";
-                    } else {
-                        playBtn.textContent = "▶ Play";
-                    }
-                }
-
-                // Check if we transitioned to the next song
-                if (currentSongData.next_uri && data.uri === currentSongData.next_uri) {
-                    console.log("Detected skip to next song on Spotify");
-                    nextSong(true);
-                    return;
-                }
-                
-                // Check if we jumped to a different song
-                if (data.playing_index !== undefined && data.playing_index !== -1 && data.playing_index !== currentSongData.internal_index) {
-                    console.log(`Detected jump to index ${data.playing_index}`);
-                    jumpToSong(data.playing_index);
-                    return;
-                }
-
-                // Check if our song is the one playing (or was playing)
-                if (data.uri === currentSongData.uri) {
-                    if (data.is_playing) {
-                        hasStartedPlaying = true;
-                    } else if (hasStartedPlaying) {
-                        // It was playing, now it's not.
-                        // We rely on Spotify to auto-skip to the next song, which will be caught by the URI check above.
-                        // So we don't need to manually call nextSong() here anymore.
-                    }
-                } else {
-                    // Debugging info if URIs don't match
-                    console.log(`URI Mismatch. Expected: ${currentSongData.uri}, Got: ${data.uri}. Next Expected: ${currentSongData.next_uri}`);
-                }
-
-                if (data.scores) {
-                    updateScoreboard(data.scores);
-                }
-            } catch (e) {
-                console.error("Polling error", e);
-            }
-        }
-
-        async function togglePlayback() {
-            const playBtn = document.getElementById('btn-play-pause');
-            const isPlaying = playBtn.textContent.includes("Pause");
-            
-            if (isPlaying) {
-                await fetch('/api/pause', { method: 'POST' });
-            } else {
-                await fetch('/api/play', { method: 'POST' });
-            }
-        }
-
-        async function playSong() {
-            try {
-                const res = await fetch('/api/play', { method: 'POST' });
-                const data = await res.json();
-                if (data.error) {
-                    alert(data.error);
-                }
-            } catch (e) {
-                alert("Error playing song");
-            }
-        }
-
-        function revealPlayer() {
-            document.getElementById('player-box').classList.add('visible');
-            
-            if (revealInterval) clearInterval(revealInterval);
-            const btn = document.getElementById('btn-auto-reveal');
-            if (btn) {
-                if (isAutoRevealEnabled) {
-                    btn.innerText = "Auto Reveal: ON";
-                } else {
-                    btn.innerText = "Auto Reveal: OFF";
-                }
-                btn.disabled = false;
-            }
-        }
-
-        function toggleAutoReveal() {
-            isAutoRevealEnabled = !isAutoRevealEnabled;
-            const btn = document.getElementById('btn-auto-reveal');
-            
-            if (isAutoRevealEnabled) {
-                btn.classList.add('active');
-                startAutoRevealCountdown();
-            } else {
-                btn.classList.remove('active');
-                btn.innerText = "Auto Reveal: OFF";
-                if (revealInterval) clearInterval(revealInterval);
-            }
-        }
-
-        function startAutoRevealCountdown() {
-            if (revealInterval) clearInterval(revealInterval);
-            
-            const btn = document.getElementById('btn-auto-reveal');
-            let timeLeft = 30;
-            btn.innerText = `Auto Reveal: ${timeLeft}s`;
-            
-            revealInterval = setInterval(() => {
-                timeLeft--;
-                if (timeLeft <= 0) {
-                    clearInterval(revealInterval);
-                    revealPlayer();
-                } else {
-                    btn.innerText = `Auto Reveal: ${timeLeft}s`;
-                }
-            }, 1000);
-        }
-
-        async function nextSong(fromSpotifySkip = false) {
-            if (autoSkipTimer) clearTimeout(autoSkipTimer);
-            
-            // Pause current song first (optional, but good UX)
-            // Only pause if we are NOT skipping because of Spotify (which means it's already playing the next one)
-            if (!fromSpotifySkip) {
-                await fetch('/api/pause', { method: 'POST' });
-            }
-            
-            const response = await fetch('/api/next', { method: 'POST' });
-            const data = await response.json();
-            
-            if (data.finished) {
-                loadCurrentSong(); // Will show finished screen
-            } else {
-                loadCurrentSong();
-            }
-        }
-
-        // Initial load
-        loadCurrentSong();
-
-        async function updateScore(player, delta) {
-            try {
-                const res = await fetch('/api/score', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ player: player, delta: delta })
-                });
-                const scores = await res.json();
-                updateScoreboard(scores);
-            } catch (e) {
-                console.error("Error updating score", e);
-            }
-        }
-
-        function updateScoreboard(scores) {
-            // Update values
-            for (const [player, score] of Object.entries(scores)) {
-                const el = document.getElementById(`score-${player}`);
-                if (el) el.textContent = score;
-            }
-
-            // Sort
-            const container = document.getElementById('scoreboard-list');
-            const rows = Array.from(container.getElementsByClassName('score-row'));
-            
-            rows.sort((a, b) => {
-                const scoreA = parseInt(a.querySelector('.score-val').textContent);
-                const scoreB = parseInt(b.querySelector('.score-val').textContent);
-                return scoreB - scoreA; // Descending
-            });
-
-            rows.forEach(row => container.appendChild(row));
-        }
-
-        // Keyboard shortcuts
-        document.addEventListener('keydown', (e) => {
-            if (e.code === "Space") {
-                e.preventDefault();
-                revealPlayer();
-            }
-        });
-    </script>
+    <script src="{{ url_for('static', filename='js/help.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/game.js') }}"></script>
 </body>
 </html>

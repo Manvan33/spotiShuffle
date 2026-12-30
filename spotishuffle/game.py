@@ -1,0 +1,863 @@
+"""Thread-safe game state management, multiplayer voting, and player persistence."""
+
+from __future__ import annotations
+
+import difflib
+import json
+import random
+import re
+import secrets
+import threading
+import time
+import unicodedata
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from spotishuffle.spotify_client import Song
+
+ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+MAX_ROUND_POINTS = 1000
+MIN_ROUND_POINTS = 200
+SONG_MODES = ("title_only", "artist_only", "both_combined", "both_separate")
+
+
+def format_song_combined(song: Song) -> str:
+    return f"{song.title} — {song.artist}"
+
+
+def format_owners_label(owners: tuple[str, ...]) -> str:
+    if len(owners) <= 1:
+        return owners[0] if owners else ""
+    if len(owners) == 2:
+        return f"{owners[0]} & {owners[1]}"
+    return f"{', '.join(owners[:-1])} & {owners[-1]}"
+
+
+def deduplicate_songs(songs: list[Song]) -> list[Song]:
+    """Merge duplicate tracks (by Spotify URI) so any of their owners counts as correct."""
+    merged: dict[str, tuple[Song, list[str]]] = {}
+    for song in songs:
+        if song.uri not in merged:
+            merged[song.uri] = (song, list(song.owners))
+        else:
+            _, owners_list = merged[song.uri]
+            for owner in song.owners:
+                if owner not in owners_list:
+                    owners_list.append(owner)
+
+    result: list[Song] = []
+    for base_song, owners_list in merged.values():
+        owners_tuple = tuple(owners_list)
+        result.append(
+            Song(
+                player=format_owners_label(owners_tuple),
+                title=base_song.title,
+                artist=base_song.artist,
+                uri=base_song.uri,
+                image=base_song.image,
+                duration_ms=base_song.duration_ms,
+                owners=owners_tuple,
+            )
+        )
+    return result
+
+
+def normalize_song_text(text: str) -> str:
+    """Normalize a song title or guess for forgiving blind-test comparison."""
+    # Remove parenthetical / bracketed suffixes like "(feat. X)", "(Remastered 2009)", "[Radio Edit]"
+    cleaned = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", text)
+    # Remove trailing " - Remastered..." / " - Single Version..." metadata
+    cleaned = re.sub(r"\s+-\s+.*$", "", cleaned)
+    # Strip diacritics / accents
+    cleaned = unicodedata.normalize("NFKD", cleaned)
+    cleaned = "".join(ch for ch in cleaned if not unicodedata.combining(ch))
+    # Lowercase and keep alphanumeric + spaces
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_song_guess_correct(guess: str, title: str) -> bool:
+    """Return True if the player's guess reasonably matches the song title."""
+    norm_guess = normalize_song_text(guess)
+    norm_title = normalize_song_text(title)
+    if not norm_guess or not norm_title:
+        return False
+    if norm_guess == norm_title:
+        return True
+    # Accept if user typed "Artist - Title" or extra words containing the full title
+    if len(norm_title) >= 4 and norm_title in norm_guess:
+        return True
+    # Fuzzy match for minor typos (e.g. "bohemian rapsody")
+    ratio = difflib.SequenceMatcher(None, norm_guess, norm_title).ratio()
+    return ratio >= 0.75
+
+
+class PlayerStore:
+    """Persists player name -> playlist URL mappings to disk."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> dict[str, str]:
+        if not self.path.exists():
+            return {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def save(self, players: dict[str, str]) -> None:
+        self.path.write_text(
+            json.dumps(players, indent=4, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+
+class GameManager:
+    """Manages the shuffled song queue, game modes, multiplayer room, voting, and scoreboard."""
+
+    def __init__(
+        self,
+        rng: random.Random | None = None,
+        clock: Callable[[], float] | None = None,
+        scoring_window_seconds: float = 30.0,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._rng = rng or random.Random()
+        self._clock = clock or time.monotonic
+        self._scoring_window_seconds = max(1.0, float(scoring_window_seconds))
+
+        self._songs: list[Song] = []
+        self._current_index: int = 0
+        self._players: dict[str, str] = {}
+        self._scores: dict[str, int] = {}
+        self._last_queued_index: int = -1
+
+        # Game mode options
+        self._guess_owner: bool = True
+        self._guess_song: bool = False
+        self._song_mode: str = "title_only"
+        self._auto_reveal_enabled: bool = False
+        self._reveal_deadline: float | None = None
+
+        # Multiplayer room state
+        self._room_code: str = ""
+        self._joined_by_player: dict[str, str] = {}  # player_name -> client_token
+        self._player_by_token: dict[str, str] = {}   # client_token -> player_name
+        self._round_started_at: float = 0.0
+        self._round_revealed: bool = False
+        self._owner_votes: dict[str, dict[str, Any]] = {}
+        self._song_votes: dict[str, dict[str, Any]] = {}
+        self._artist_votes: dict[str, dict[str, Any]] = {}
+        self._skip_votes: set[str] = set()
+        self._round_song_options: list[str] = []
+        self._round_artist_options: list[str] = []
+
+    def _generate_room_code(self) -> str:
+        return "".join(self._rng.choice(ROOM_CODE_ALPHABET) for _ in range(4))
+
+    def _has_song_choice_locked(self) -> bool:
+        return self._guess_song and self._song_mode in {"title_only", "both_combined", "both_separate"}
+
+    def _has_artist_choice_locked(self) -> bool:
+        return self._guess_song and self._song_mode in {"artist_only", "both_separate"}
+
+    def _build_song_options_locked(self) -> list[str]:
+        """Build up to 4 shuffled distinct song/combined options including the current track."""
+        if not self._has_song_choice_locked() or not self._songs or not (0 <= self._current_index < len(self._songs)):
+            return []
+        current = self._songs[self._current_index]
+        if self._song_mode == "both_combined":
+            correct = format_song_combined(current)
+            distractors = list({format_song_combined(s) for s in self._songs if format_song_combined(s) != correct})
+        else:
+            correct = current.title
+            distractors = list({s.title for s in self._songs if s.title != correct})
+        sample_size = min(3, len(distractors))
+        options = [correct] + self._rng.sample(distractors, sample_size)
+        self._rng.shuffle(options)
+        return options
+
+    def _build_artist_options_locked(self) -> list[str]:
+        """Build up to 4 shuffled distinct artist options including the current track."""
+        if not self._has_artist_choice_locked() or not self._songs or not (0 <= self._current_index < len(self._songs)):
+            return []
+        correct = self._songs[self._current_index].artist
+        distractors = list({s.artist for s in self._songs if s.artist != correct})
+        sample_size = min(3, len(distractors))
+        options = [correct] + self._rng.sample(distractors, sample_size)
+        self._rng.shuffle(options)
+        return options
+
+    def _reset_round_locked(self) -> None:
+        now = self._clock()
+        self._round_started_at = now
+        self._round_revealed = False
+        self._owner_votes = {}
+        self._song_votes = {}
+        self._artist_votes = {}
+        self._skip_votes = set()
+        self._round_song_options = self._build_song_options_locked()
+        self._round_artist_options = self._build_artist_options_locked()
+        self._reveal_deadline = (
+            now + self._scoring_window_seconds if self._auto_reveal_enabled else None
+        )
+
+    def set_auto_reveal(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._auto_reveal_enabled = bool(enabled)
+            if self._auto_reveal_enabled and not self._round_revealed:
+                self._reveal_deadline = self._clock() + self._scoring_window_seconds
+            else:
+                self._reveal_deadline = None
+            return {
+                "auto_reveal_enabled": self._auto_reveal_enabled,
+                "reveal_remaining_s": self._reveal_remaining_locked(),
+            }
+
+    def _reveal_remaining_locked(self) -> int | None:
+        if not self._auto_reveal_enabled or self._round_revealed or self._reveal_deadline is None:
+            return None
+        return max(0, int(round(self._reveal_deadline - self._clock())))
+
+    def start_new_game(
+        self,
+        players: dict[str, str],
+        songs: list[Song],
+        *,
+        guess_owner: bool = True,
+        guess_song: bool = False,
+        song_mode: str = "title_only",
+    ) -> None:
+        """Reset all game & room state, set modes, generate a room code, and shuffle songs."""
+        if not guess_owner and not guess_song:
+            guess_owner = True
+        if song_mode not in SONG_MODES:
+            song_mode = "title_only"
+
+        shuffled = deduplicate_songs(songs)
+        self._rng.shuffle(shuffled)
+        with self._lock:
+            self._players = dict(players)
+            self._scores = {name: 0 for name in players}
+            self._songs = shuffled
+            self._current_index = 0
+            self._last_queued_index = -1
+            self._guess_owner = bool(guess_owner)
+            self._guess_song = bool(guess_song)
+            self._song_mode = song_mode
+            self._room_code = self._generate_room_code()
+            self._joined_by_player = {}
+            self._player_by_token = {}
+            self._reset_round_locked()
+
+    @property
+    def room_code(self) -> str:
+        with self._lock:
+            return self._room_code
+
+    @property
+    def guess_owner(self) -> bool:
+        with self._lock:
+            return self._guess_owner
+
+    @property
+    def guess_song(self) -> bool:
+        with self._lock:
+            return self._guess_song
+
+    @property
+    def song_mode(self) -> str:
+        with self._lock:
+            return self._song_mode
+
+    @property
+    def mode_label(self) -> str:
+        with self._lock:
+            parts: list[str] = []
+            if self._guess_owner:
+                parts.append("Owner")
+            if self._guess_song:
+                song_labels = {
+                    "title_only": "Title",
+                    "artist_only": "Artist",
+                    "both_combined": "Title & Artist",
+                    "both_separate": "Title + Artist",
+                }
+                parts.append(song_labels.get(self._song_mode, "Song"))
+            return " + ".join(parts) if parts else "Owner"
+
+    @property
+    def player_names(self) -> list[str]:
+        with self._lock:
+            return list(self._players.keys())
+
+    @property
+    def has_songs(self) -> bool:
+        with self._lock:
+            return len(self._songs) > 0
+
+    @property
+    def scores(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._scores)
+
+    @property
+    def current_index(self) -> int:
+        with self._lock:
+            return self._current_index
+
+    @property
+    def last_queued_index(self) -> int:
+        with self._lock:
+            return self._last_queued_index
+
+    @last_queued_index.setter
+    def last_queued_index(self, value: int) -> None:
+        with self._lock:
+            self._last_queued_index = value
+
+    def get_current_song(self) -> Song | None:
+        with self._lock:
+            if not self._songs or not (0 <= self._current_index < len(self._songs)):
+                return None
+            return self._songs[self._current_index]
+
+    def get_next_song_uri(self) -> str | None:
+        with self._lock:
+            next_idx = self._current_index + 1
+            if 0 <= next_idx < len(self._songs):
+                return self._songs[next_idx].uri
+            return None
+
+    def get_current_payload(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._songs or self._current_index >= len(self._songs):
+                return {
+                    "finished": True,
+                    "room_code": self._room_code,
+                    "guess_owner": self._guess_owner,
+                    "guess_song": self._guess_song,
+                }
+
+            song = self._songs[self._current_index]
+            next_uri = (
+                self._songs[self._current_index + 1].uri
+                if self._current_index + 1 < len(self._songs)
+                else None
+            )
+            hide_song = self._guess_song and not self._round_revealed
+
+            return {
+                "finished": False,
+                "room_code": self._room_code,
+                "guess_owner": self._guess_owner,
+                "guess_song": self._guess_song,
+                "title": None if hide_song else song.title,
+                "artist": None if hide_song else song.artist,
+                "image": None if hide_song else song.image,
+                "player": song.player,
+                "duration_ms": song.duration_ms,
+                "uri": song.uri,
+                "next_uri": next_uri,
+                "index": self._current_index + 1,
+                "internal_index": self._current_index,
+                "total": len(self._songs),
+                "has_previous": self._current_index > 0,
+                "revealed": self._round_revealed,
+            }
+
+    def advance(self, expected_index: int | None = None) -> dict[str, Any]:
+        with self._lock:
+            if expected_index is not None and expected_index != self._current_index:
+                return self.get_current_payload()
+            if self._current_index < len(self._songs):
+                self._current_index += 1
+                self._reset_round_locked()
+            return self.get_current_payload()
+
+    def previous(self) -> dict[str, Any]:
+        with self._lock:
+            if self._current_index > 0:
+                self._current_index -= 1
+                self._last_queued_index = -1
+                self._reset_round_locked()
+            return self.get_current_payload()
+
+    def jump_to(self, index: int) -> dict[str, Any]:
+        with self._lock:
+            if 0 <= index < len(self._songs):
+                if index != self._current_index:
+                    self._current_index = index
+                    self._reset_round_locked()
+                self._last_queued_index = index
+            return self.get_current_payload()
+
+    def update_score(self, player: str, delta: int) -> dict[str, int]:
+        with self._lock:
+            if player in self._scores:
+                self._scores[player] += delta
+            return dict(self._scores)
+
+    def find_playing_index(self, current_uri: str | None) -> int:
+        """Find the song index matching current_uri, preferring the closest to current_index."""
+        if not current_uri:
+            return -1
+        with self._lock:
+            if not self._songs:
+                return -1
+            if (
+                0 <= self._current_index < len(self._songs)
+                and self._songs[self._current_index].uri == current_uri
+            ):
+                return self._current_index
+            matches = [i for i, s in enumerate(self._songs) if s.uri == current_uri]
+            if not matches:
+                return -1
+            return min(matches, key=lambda idx: abs(idx - self._current_index))
+
+    # --- Multiplayer room & voting methods ---
+
+    def _matches_room_locked(self, code: str | None) -> bool:
+        return bool(self._room_code and code and code.strip().upper() == self._room_code)
+
+    def _compute_speed_points(self, elapsed_s: float) -> int:
+        ratio = max(0.0, 1.0 - (max(0.0, elapsed_s) / self._scoring_window_seconds))
+        return int(round(MIN_ROUND_POINTS + (MAX_ROUND_POINTS - MIN_ROUND_POINTS) * ratio))
+
+    def _completed_voters_locked(self) -> list[str]:
+        """Return players who have locked in all active guess types for this round."""
+        completed: list[str] = []
+        need_song = self._has_song_choice_locked()
+        need_artist = self._has_artist_choice_locked()
+        for player in self._joined_by_player:
+            owner_ok = (not self._guess_owner) or (player in self._owner_votes)
+            song_ok = (not need_song) or (player in self._song_votes)
+            artist_ok = (not need_artist) or (player in self._artist_votes)
+            if owner_ok and song_ok and artist_ok:
+                completed.append(player)
+        return completed
+
+    def get_room_info(self, code: str) -> dict[str, Any] | None:
+        with self._lock:
+            if not self._matches_room_locked(code) or not self._songs:
+                return None
+            return {
+                "room_code": self._room_code,
+                "players": list(self._players.keys()),
+                "joined_players": list(self._joined_by_player.keys()),
+                "guess_owner": self._guess_owner,
+                "guess_song": self._guess_song,
+            }
+
+    def join_player(
+        self, code: str, player_name: str, existing_token: str | None = None
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Claim a seat for a setup player. Returns (payload, error_message)."""
+        with self._lock:
+            if not self._matches_room_locked(code) or not self._songs:
+                return None, "Room not found or no active game."
+            if player_name not in self._players:
+                return None, "Only players from the game setup can join."
+
+            current_token = self._joined_by_player.get(player_name)
+            if current_token is not None:
+                if existing_token and existing_token == current_token:
+                    return {
+                        "room_code": self._room_code,
+                        "player": player_name,
+                        "token": current_token,
+                    }, None
+                return None, f"{player_name} has already joined on another device."
+
+            if existing_token and existing_token in self._player_by_token:
+                old_player = self._player_by_token.pop(existing_token)
+                self._joined_by_player.pop(old_player, None)
+
+            token = existing_token or secrets.token_urlsafe(16)
+            self._joined_by_player[player_name] = token
+            self._player_by_token[token] = player_name
+            return {
+                "room_code": self._room_code,
+                "player": player_name,
+                "token": token,
+            }, None
+
+    def submit_vote(
+        self,
+        code: str,
+        token: str,
+        guess: str,
+        guess_type: str = "owner",
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Lock in a player's single vote for 'owner' or 'song' in the current round."""
+        with self._lock:
+            if not self._matches_room_locked(code):
+                return None, "Invalid room code."
+            voter = self._player_by_token.get(token)
+            if not voter:
+                return None, "You must join the room before voting."
+            if not self._songs or self._current_index >= len(self._songs):
+                return None, "The game has finished."
+            if self._round_revealed:
+                return None, "Voting is closed for this round."
+
+            elapsed_s = round(max(0.0, self._clock() - self._round_started_at), 2)
+
+            if guess_type == "owner":
+                if not self._guess_owner:
+                    return None, "Owner guessing is not enabled for this game."
+                if voter in self._owner_votes:
+                    return None, "You have already locked in your owner vote for this round."
+                if guess not in self._players:
+                    return None, "Invalid player choice."
+                self._owner_votes[voter] = {
+                    "guess": guess,
+                    "elapsed_s": elapsed_s,
+                    "correct": False,
+                    "points": 0,
+                }
+            elif guess_type == "song":
+                if not self._has_song_choice_locked():
+                    return None, "Song title guessing is not enabled for this game."
+                if voter in self._song_votes:
+                    return None, "You have already locked in your song guess for this round."
+                clean_guess = guess.strip()
+                if clean_guess not in self._round_song_options:
+                    return None, "Invalid song choice."
+                self._song_votes[voter] = {
+                    "guess": clean_guess,
+                    "elapsed_s": elapsed_s,
+                    "correct": False,
+                    "points": 0,
+                }
+            elif guess_type == "artist":
+                if not self._has_artist_choice_locked():
+                    return None, "Artist guessing is not enabled for this game."
+                if voter in self._artist_votes:
+                    return None, "You have already locked in your artist guess for this round."
+                clean_guess = guess.strip()
+                if clean_guess not in self._round_artist_options:
+                    return None, "Invalid artist choice."
+                self._artist_votes[voter] = {
+                    "guess": clean_guess,
+                    "elapsed_s": elapsed_s,
+                    "correct": False,
+                    "points": 0,
+                }
+            else:
+                return None, "Invalid guess type."
+
+            return {
+                "status": "locked",
+                "type": guess_type,
+                "guess": guess.strip(),
+                "elapsed_s": elapsed_s,
+            }, None
+
+    def reveal_round(self) -> dict[str, Any]:
+        """Reveal the current song/owner and award Kahoot-style speed points once."""
+        with self._lock:
+            song = self.get_current_song()
+            if song is None:
+                return {"finished": True, "scores": dict(self._scores)}
+
+            if not self._round_revealed:
+                self._round_revealed = True
+                if self._guess_owner:
+                    for voter, vote in self._owner_votes.items():
+                        if vote["guess"] in song.owners:
+                            pts = self._compute_speed_points(vote["elapsed_s"])
+                            vote["correct"] = True
+                            vote["points"] = pts
+                            if voter in self._scores:
+                                self._scores[voter] += pts
+                        else:
+                            vote["correct"] = False
+                            vote["points"] = 0
+
+                if self._has_song_choice_locked():
+                    expected_song = (
+                        format_song_combined(song)
+                        if self._song_mode == "both_combined"
+                        else song.title
+                    )
+                    for voter, vote in self._song_votes.items():
+                        if vote["guess"] == expected_song:
+                            pts = self._compute_speed_points(vote["elapsed_s"])
+                            vote["correct"] = True
+                            vote["points"] = pts
+                            if voter in self._scores:
+                                self._scores[voter] += pts
+                        else:
+                            vote["correct"] = False
+                            vote["points"] = 0
+
+                if self._has_artist_choice_locked():
+                    for voter, vote in self._artist_votes.items():
+                        if vote["guess"] == song.artist:
+                            pts = self._compute_speed_points(vote["elapsed_s"])
+                            vote["correct"] = True
+                            vote["points"] = pts
+                            if voter in self._scores:
+                                self._scores[voter] += pts
+                        else:
+                            vote["correct"] = False
+                            vote["points"] = 0
+
+            return {
+                "finished": False,
+                "owner": song.player,
+                "owners": list(song.owners),
+                "title": song.title,
+                "artist": song.artist,
+                "image": song.image,
+                "guess_owner": self._guess_owner,
+                "guess_song": self._guess_song,
+                "revealed": True,
+                "round_results": self._format_round_results_locked(),
+                "round_points": self._round_points_by_player_locked(),
+                "scores": dict(self._scores),
+            }
+
+    def _round_points_by_player_locked(self) -> dict[str, int]:
+        points: dict[str, int] = {}
+        voters = (
+            set(self._owner_votes.keys())
+            | set(self._song_votes.keys())
+            | set(self._artist_votes.keys())
+        )
+        for voter in voters:
+            ov = self._owner_votes.get(voter)
+            sv = self._song_votes.get(voter)
+            av = self._artist_votes.get(voter)
+            total = (
+                (ov["points"] if ov else 0)
+                + (sv["points"] if sv else 0)
+                + (av["points"] if av else 0)
+            )
+            if total > 0:
+                points[voter] = total
+        return points
+
+    def _format_round_results_locked(self) -> list[dict[str, Any]]:
+        voters = (
+            set(self._owner_votes.keys())
+            | set(self._song_votes.keys())
+            | set(self._artist_votes.keys())
+        )
+        results: list[dict[str, Any]] = []
+
+        for voter in voters:
+            ov = self._owner_votes.get(voter)
+            sv = self._song_votes.get(voter)
+            av = self._artist_votes.get(voter)
+            total_pts = (
+                (ov["points"] if ov else 0)
+                + (sv["points"] if sv else 0)
+                + (av["points"] if av else 0)
+            )
+            min_elapsed = min(
+                [v["elapsed_s"] for v in (ov, sv, av) if v is not None],
+                default=0.0,
+            )
+            results.append(
+                {
+                    "voter": voter,
+                    "owner_guess": ov["guess"] if ov else None,
+                    "owner_correct": ov["correct"] if ov else False,
+                    "owner_points": ov["points"] if ov else 0,
+                    "owner_elapsed_s": ov["elapsed_s"] if ov else None,
+                    "song_guess": sv["guess"] if sv else None,
+                    "song_correct": sv["correct"] if sv else False,
+                    "song_points": sv["points"] if sv else 0,
+                    "song_elapsed_s": sv["elapsed_s"] if sv else None,
+                    "artist_guess": av["guess"] if av else None,
+                    "artist_correct": av["correct"] if av else False,
+                    "artist_points": av["points"] if av else 0,
+                    "artist_elapsed_s": av["elapsed_s"] if av else None,
+                    "points": total_pts,
+                    "correct": total_pts > 0,
+                    "elapsed_s": min_elapsed,
+                }
+            )
+
+        results.sort(key=lambda r: (-r["points"], r["elapsed_s"]))
+        return results
+
+    def _skip_needed_locked(self) -> int:
+        joined = len(self._joined_by_player)
+        return (joined // 2) + 1 if joined > 0 else 1
+
+    def vote_skip(
+        self, code: str, token: str, expected_index: int | None = None
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Record a player's skip vote; advance immediately if strict majority is reached."""
+        with self._lock:
+            if not self._matches_room_locked(code):
+                return None, "Invalid room code."
+            voter = self._player_by_token.get(token)
+            if not voter:
+                return None, "You must join the room before voting."
+            if not self._songs or self._current_index >= len(self._songs):
+                return None, "The game has finished."
+            if not self._round_revealed:
+                return None, "You can only vote to skip after the reveal."
+
+            # Ignore stale skip votes sent for a round that has already changed
+            if expected_index is not None and expected_index != self._current_index:
+                return {
+                    "skipped": False,
+                    "stale": True,
+                    "skip_votes": len(self._skip_votes),
+                    "skip_needed": self._skip_needed_locked(),
+                }, None
+
+            self._skip_votes.add(voter)
+            needed = self._skip_needed_locked()
+            count = len(self._skip_votes)
+
+            if count >= needed:
+                self._current_index += 1
+                self._last_queued_index = -1
+                self._reset_round_locked()
+                return {
+                    "skipped": True,
+                    "skip_votes": count,
+                    "skip_needed": needed,
+                }, None
+
+            return {
+                "skipped": False,
+                "skip_votes": count,
+                "skip_needed": needed,
+            }, None
+
+    def get_host_round_state(self) -> dict[str, Any]:
+        """Return multiplayer status for the host screen without leaking guesses before reveal."""
+        with self._lock:
+            song = self.get_current_song()
+            state: dict[str, Any] = {
+                "room_code": self._room_code,
+                "current_index": self._current_index,
+                "guess_owner": self._guess_owner,
+                "guess_song": self._guess_song,
+                "joined_players": list(self._joined_by_player.keys()),
+                "voted_players": self._completed_voters_locked(),
+                "skip_votes": len(self._skip_votes),
+                "skip_needed": self._skip_needed_locked(),
+                "auto_reveal_enabled": self._auto_reveal_enabled,
+                "reveal_remaining_s": self._reveal_remaining_locked(),
+                "revealed": self._round_revealed,
+                "round_results": (
+                    self._format_round_results_locked() if self._round_revealed else []
+                ),
+                "round_points": (
+                    self._round_points_by_player_locked() if self._round_revealed else {}
+                ),
+            }
+            if self._round_revealed and song is not None:
+                state["revealed_song"] = {
+                    "title": song.title,
+                    "artist": song.artist,
+                    "image": song.image,
+                    "owner": song.player,
+                }
+            return state
+
+    def get_player_state(self, code: str, token: str) -> tuple[dict[str, Any] | None, str | None]:
+        """Return mobile player state for the current round."""
+        with self._lock:
+            if not self._matches_room_locked(code):
+                return None, "Room not found."
+            voter = self._player_by_token.get(token)
+            if not voter:
+                return None, "Session not found. Please rejoin the room."
+
+            sorted_scores = sorted(
+                self._scores.items(), key=lambda kv: kv[1], reverse=True
+            )
+            round_pts = self._round_points_by_player_locked() if self._round_revealed else {}
+            leaderboard = [
+                {
+                    "player": name,
+                    "score": pts,
+                    "round_points": round_pts.get(name, 0),
+                }
+                for name, pts in sorted_scores
+            ]
+
+            if not self._songs or self._current_index >= len(self._songs):
+                return {
+                    "finished": True,
+                    "room_code": self._room_code,
+                    "me": voter,
+                    "my_score": self._scores.get(voter, 0),
+                    "leaderboard": leaderboard,
+                }, None
+
+            song = self._songs[self._current_index]
+            my_owner = self._owner_votes.get(voter)
+            my_song = self._song_votes.get(voter)
+            my_artist = self._artist_votes.get(voter)
+            hide_song = self._guess_song and not self._round_revealed
+
+            payload: dict[str, Any] = {
+                "finished": False,
+                "room_code": self._room_code,
+                "me": voter,
+                "my_score": self._scores.get(voter, 0),
+                "index": self._current_index + 1,
+                "total": len(self._songs),
+                "guess_owner": self._guess_owner,
+                "guess_song": self._guess_song,
+                "song_mode": self._song_mode,
+                "has_song_choice": self._has_song_choice_locked(),
+                "has_artist_choice": self._has_artist_choice_locked(),
+                "title": None if hide_song else song.title,
+                "artist": None if hide_song else song.artist,
+                "image": None if hide_song else song.image,
+                "players": list(self._players.keys()),
+                "song_options": list(self._round_song_options),
+                "artist_options": list(self._round_artist_options),
+                "my_owner_vote": my_owner["guess"] if my_owner else None,
+                "my_song_vote": my_song["guess"] if my_song else None,
+                "my_artist_vote": my_artist["guess"] if my_artist else None,
+                "revealed": self._round_revealed,
+                "votes_count": len(self._completed_voters_locked()),
+                "joined_count": len(self._joined_by_player),
+                "skip_votes": len(self._skip_votes),
+                "skip_needed": self._skip_needed_locked(),
+                "my_skip_vote": voter in self._skip_votes,
+                "auto_reveal_enabled": self._auto_reveal_enabled,
+                "reveal_remaining_s": self._reveal_remaining_locked(),
+                "reveal_total_s": int(self._scoring_window_seconds),
+                "leaderboard": leaderboard,
+            }
+
+            if self._round_revealed:
+                owner_pts = my_owner["points"] if my_owner else 0
+                song_pts = my_song["points"] if my_song else 0
+                artist_pts = my_artist["points"] if my_artist else 0
+                payload["owner"] = song.player
+                payload["owners"] = list(song.owners)
+                payload["expected_song_option"] = (
+                    format_song_combined(song)
+                    if self._song_mode == "both_combined"
+                    else song.title
+                )
+                payload["my_owner_correct"] = bool(my_owner and my_owner["correct"])
+                payload["my_owner_points"] = owner_pts
+                payload["my_song_correct"] = bool(my_song and my_song["correct"])
+                payload["my_song_points"] = song_pts
+                payload["my_artist_correct"] = bool(my_artist and my_artist["correct"])
+                payload["my_artist_points"] = artist_pts
+                payload["my_points_earned"] = owner_pts + song_pts + artist_pts
+                payload["my_correct"] = (owner_pts + song_pts + artist_pts) > 0
+                payload["round_results"] = self._format_round_results_locked()
+
+            return payload, None

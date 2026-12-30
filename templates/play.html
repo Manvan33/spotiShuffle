@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+    <title>SpotiShuffle - Join &amp; Play</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="player-page" data-initial-room="{{ initial_room_code }}">
+    <header class="player-header">
+        <span class="brand-title">SpotiShuffle</span>
+        <span id="player-badge" class="room-pill" hidden></span>
+    </header>
+
+    <div id="player-error" class="flash flash-error" hidden></div>
+
+    <!-- Step 1: Join Room & Claim Seat -->
+    <main id="join-screen" class="card player-card">
+        <h2>Join a Game</h2>
+        <p class="muted-text">Enter the 4-letter room code shown on the host screen.</p>
+
+        <form id="room-lookup-form" class="room-code-form">
+            <input
+                type="text"
+                id="room-code-input"
+                maxlength="4"
+                autocomplete="off"
+                autocapitalize="characters"
+                placeholder="ABCD"
+                value="{{ initial_room_code }}"
+                required
+            >
+            <button type="submit">Find Room</button>
+        </form>
+
+        <div id="seat-picker" hidden>
+            <h3>Who are you?</h3>
+            <div id="seat-list" class="choice-grid"></div>
+        </div>
+    </main>
+
+    <!-- Step 2: Active Round -->
+    <main id="play-screen" class="card player-card" hidden>
+        <div class="round-meta">
+            <span>Song <strong id="p-index">1</strong> / <span id="p-total">1</span></span>
+            <span class="my-score-pill"><strong id="p-score">0</strong> pts</span>
+        </div>
+
+        <div id="p-reveal-timer" class="mobile-reveal-countdown" hidden>
+            <div class="mobile-reveal-label">&#x23F1; Reveal in <strong id="p-reveal-sec">30s</strong></div>
+            <div class="mobile-reveal-bar-track">
+                <div id="p-reveal-bar" class="mobile-reveal-bar-fill"></div>
+            </div>
+        </div>
+
+        <img id="p-album-art" class="mobile-art" src="" alt="Album Art">
+        <h2 id="p-song-title" class="mobile-title">Song Title</h2>
+        <h3 id="p-song-artist" class="mobile-artist">Artist</h3>
+
+        <!-- Mode: Guess Song Title / Combined (4 choices) -->
+        <div id="p-song-guess-section" class="guess-block" hidden>
+            <p id="p-song-prompt" class="vote-prompt">Which song is playing?</p>
+            <div id="p-song-choices" class="choice-grid"></div>
+        </div>
+
+        <!-- Mode: Guess Artist (4 choices) -->
+        <div id="p-artist-guess-section" class="guess-block" hidden>
+            <p class="vote-prompt">Who is the artist?</p>
+            <div id="p-artist-choices" class="choice-grid"></div>
+        </div>
+
+        <!-- Mode: Guess Playlist Owner -->
+        <div id="p-owner-guess-section" class="guess-block" hidden>
+            <p class="vote-prompt">Who added this song?</p>
+            <div id="p-choices" class="choice-grid"></div>
+        </div>
+
+        <p id="p-vote-status" class="vote-status-text" hidden></p>
+
+        <div id="p-skip-section" class="skip-action" hidden>
+            <button type="button" id="btn-vote-skip" class="secondary skip-btn">
+                &#x23ED; Vote Skip (0/1)
+            </button>
+        </div>
+
+        <div id="p-reveal-banner" class="reveal-banner" hidden>
+            <div id="p-reveal-headline" class="reveal-headline"></div>
+            <div id="p-reveal-sub" class="reveal-sub"></div>
+        </div>
+
+        <div id="p-lyrics-section" class="lyrics-actions" hidden>
+            <button type="button" id="btn-p-lyrics" class="secondary lyrics-btn">&#x1F3A4; Show Lyrics</button>
+            <pre id="p-lyrics-box" class="lyrics-box" hidden></pre>
+        </div>
+
+        <div id="p-leaderboard-box" class="mobile-leaderboard" hidden>
+            <h3>Leaderboard</h3>
+            <div id="p-leaderboard"></div>
+        </div>
+    </main>
+
+    <!-- Step 3: Game Over -->
+    <main id="play-finished-screen" class="card player-card" hidden>
+        <h2>Game Over!</h2>
+        <p class="muted-text">Final Standings</p>
+        <div id="p-final-leaderboard" class="mobile-leaderboard"></div>
+        <button type="button" id="btn-rejoin-new" style="margin-top: 20px; width: 100%;">Join Another Game</button>
+    </main>
+
+    <script src="{{ url_for('static', filename='js/play.js') }}"></script>
+</body>
+</html>

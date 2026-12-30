@@ -4,92 +4,114 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SpotiShuffle - Setup</title>
-    <style>
-        body { font-family: sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; background-color: #121212; color: white; }
-        .player-row { display: flex; gap: 10px; margin-bottom: 10px; }
-        input { padding: 8px; border-radius: 4px; border: none; flex: 1; }
-        button { padding: 10px 20px; background-color: #1DB954; color: white; border: none; border-radius: 20px; cursor: pointer; font-weight: bold; }
-        button:hover { background-color: #1ed760; }
-        .secondary { background-color: #535353; }
-        h1 { color: #1DB954; }
-        
-        /* Loading Overlay */
-        #loading-overlay {
-            display: none;
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-color: rgba(0, 0, 0, 0.8);
-            z-index: 1000;
-            justify-content: center;
-            align-items: center;
-            flex-direction: column;
-        }
-        .spinner {
-            border: 4px solid #f3f3f3;
-            border-top: 4px solid #1DB954;
-            border-radius: 50%;
-            width: 50px;
-            height: 50px;
-            animation: spin 1s linear infinite;
-            margin-bottom: 20px;
-        }
-        @keyframes spin {
-            0% { transform: rotate(0deg); }
-            100% { transform: rotate(360deg); }
-        }
-    </style>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
-<body>
+<body class="setup-page">
     <div id="loading-overlay">
         <div class="spinner"></div>
-        <h2>Loading Playlists...</h2>
-        <p>This might take a moment.</p>
+        <h2 id="loading-status">Loading Playlists...</h2>
+        <div class="progress-bar-track" aria-hidden="true">
+            <div id="loading-progress-bar" class="progress-bar-fill"></div>
+        </div>
+        <p id="loading-detail" class="loading-detail">Starting...</p>
+        <a id="loading-auth-link" href="#" target="_blank" rel="noopener noreferrer" hidden style="margin-top: 16px;">
+            <button type="button">Open Spotify Login</button>
+        </a>
     </div>
 
-    <h1>SpotiShuffle Setup</h1>
-    <form action="/setup" method="POST">
+    <div class="page-header">
+        <h1>SpotiShuffle Setup</h1>
+        <button type="button" id="btn-open-help" class="secondary">? Help</button>
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+        <div class="flash-list">
+            {% for category, message in messages %}
+            <div class="flash flash-{{ category }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+    {% endwith %}
+
+    <div id="setup-error" class="flash flash-error" hidden></div>
+
+    <form id="setup-form" action="{{ url_for('setup') }}" method="POST">
         <div id="players-container">
             {% if players %}
                 {% for name, link in players.items() %}
                 <div class="player-row">
                     <input type="text" name="player_name" placeholder="Player Name" value="{{ name }}" required>
-                    <input type="text" name="playlist_link" placeholder="Spotify Playlist Link" value="{{ link }}" required>
+                    <input type="url" name="playlist_link" placeholder="Spotify Playlist Link" value="{{ link }}" required>
+                    <button type="button" class="danger-icon" title="Remove player" aria-label="Remove player">&times;</button>
                 </div>
                 {% endfor %}
             {% else %}
                 <div class="player-row">
                     <input type="text" name="player_name" placeholder="Player Name" required>
-                    <input type="text" name="playlist_link" placeholder="Spotify Playlist Link" required>
+                    <input type="url" name="playlist_link" placeholder="Spotify Playlist Link" required>
+                    <button type="button" class="danger-icon" title="Remove player" aria-label="Remove player">&times;</button>
                 </div>
                 <div class="player-row">
                     <input type="text" name="player_name" placeholder="Player Name">
-                    <input type="text" name="playlist_link" placeholder="Spotify Playlist Link">
+                    <input type="url" name="playlist_link" placeholder="Spotify Playlist Link">
+                    <button type="button" class="danger-icon" title="Remove player" aria-label="Remove player">&times;</button>
                 </div>
             {% endif %}
         </div>
-        <button type="button" class="secondary" onclick="addPlayer()">+ Add Player</button>
-        <br><br>
-        <button type="submit">Start Game</button>
+
+        <div class="mode-selector card">
+            <h2>Game Mode</h2>
+            <p class="muted-text" style="margin-bottom: 12px;">Choose one or both challenges:</p>
+            <div class="mode-options">
+                <label class="mode-option">
+                    <input type="checkbox" id="opt-guess-owner" name="guess_owner" checked>
+                    <span>
+                        <strong>Guess Playlist Owner</strong>
+                        <small>Guess which player added the song</small>
+                    </span>
+                </label>
+                <label class="mode-option">
+                    <input type="checkbox" id="opt-guess-song" name="guess_song">
+                    <span>
+                        <strong>Guess Song</strong>
+                        <small>Blind test: hides cover, title &amp; artist until reveal</small>
+                    </span>
+                </label>
+            </div>
+
+            <div id="song-mode-panel" class="song-mode-panel" hidden>
+                <p class="muted-text" style="margin: 12px 0 8px;">What should players guess for the song?</p>
+                <div class="song-mode-grid">
+                    <label class="sub-mode-option">
+                        <input type="radio" name="song_mode" value="title_only" checked>
+                        <span>Title only</span>
+                    </label>
+                    <label class="sub-mode-option">
+                        <input type="radio" name="song_mode" value="artist_only">
+                        <span>Artist only</span>
+                    </label>
+                    <label class="sub-mode-option">
+                        <input type="radio" name="song_mode" value="both_combined">
+                        <span>Title + Artist (same guess)</span>
+                    </label>
+                    <label class="sub-mode-option">
+                        <input type="radio" name="song_mode" value="both_separate">
+                        <span>Title + Artist (separate)</span>
+                    </label>
+                </div>
+            </div>
+        </div>
+
+        <div class="setup-actions">
+            <button type="button" id="btn-add-player" class="secondary">+ Add Player</button>
+            <button type="submit">Start Game</button>
+        </div>
     </form>
 
-    <script>
-        function addPlayer() {
-            const container = document.getElementById('players-container');
-            const div = document.createElement('div');
-            div.className = 'player-row';
-            div.innerHTML = `
-                <input type="text" name="player_name" placeholder="Player Name">
-                <input type="text" name="playlist_link" placeholder="Spotify Playlist Link">
-            `;
-            container.appendChild(div);
-        }
+    {% include "_help_modal.html" %}
 
-        document.querySelector('form').addEventListener('submit', function() {
-            document.getElementById('loading-overlay').style.display = 'flex';
-        });
-    </script>
+    <script src="{{ url_for('static', filename='js/help.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/setup.js') }}"></script>
 </body>
 </html>

@@ -1,0 +1,372 @@
+"""Unit tests for GameManager and PlayerStore."""
+
+from __future__ import annotations
+
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+from spotishuffle.game import GameManager, PlayerStore, is_song_guess_correct
+from spotishuffle.spotify_client import Song
+
+
+def _make_song(idx: int, player: str = "Alice", uri: str | None = None) -> Song:
+    return Song(
+        player=player,
+        title=f"Track {idx}",
+        artist=f"Artist {idx}",
+        uri=uri or f"spotify:track:{idx}",
+        image=f"https://example.com/{idx}.jpg",
+        duration_ms=180_000,
+    )
+
+
+class TestGameManager(unittest.TestCase):
+    def test_start_new_game_resets_previous_scores_and_state(self) -> None:
+        gm = GameManager(rng=random.Random(42))
+        gm.start_new_game({"Alice": "url1"}, [_make_song(1, "Alice")])
+        gm.update_score("Alice", 5)
+        gm.advance()
+
+        gm.start_new_game({"Bob": "url2"}, [_make_song(2, "Bob")])
+
+        self.assertEqual(gm.scores, {"Bob": 0})
+        self.assertEqual(gm.player_names, ["Bob"])
+        self.assertEqual(gm.current_index, 0)
+        self.assertEqual(gm.last_queued_index, -1)
+
+    def test_navigation_advance_previous_jump(self) -> None:
+        gm = GameManager(rng=random.Random(1))
+        songs = [_make_song(1), _make_song(2), _make_song(3)]
+        gm.start_new_game({"Alice": "url1"}, songs)
+
+        first = gm.get_current_payload()
+        self.assertFalse(first["finished"])
+        self.assertEqual(first["index"], 1)
+        self.assertFalse(first["has_previous"])
+
+        second = gm.advance()
+        self.assertEqual(second["index"], 2)
+        self.assertTrue(second["has_previous"])
+
+        back = gm.previous()
+        self.assertEqual(back["index"], 1)
+
+        jumped = gm.jump_to(2)
+        self.assertEqual(jumped["index"], 3)
+        self.assertIsNone(jumped["next_uri"])
+
+        end = gm.advance()
+        self.assertTrue(end["finished"])
+
+    def test_find_playing_index_prefers_closest_match(self) -> None:
+        gm = GameManager(rng=random.Random(0))
+        s1 = _make_song(1, uri="spotify:track:dup")
+        s2 = _make_song(2, uri="spotify:track:other")
+        s3 = _make_song(3, uri="spotify:track:dup")
+        # Bypass shuffle determinism check by inspecting internal order after start
+        gm.start_new_game({"Alice": "url"}, [s1, s2, s3])
+        gm._songs = [s1, s2, s3]
+        gm._current_index = 2
+
+        self.assertEqual(gm.find_playing_index("spotify:track:dup"), 2)
+        gm._current_index = 0
+        self.assertEqual(gm.find_playing_index("spotify:track:dup"), 0)
+        self.assertEqual(gm.find_playing_index("spotify:track:missing"), -1)
+
+    def test_multiplayer_join_locked_vote_and_speed_scoring(self) -> None:
+        now = [100.0]
+        gm = GameManager(rng=random.Random(1), clock=lambda: now[0], scoring_window_seconds=30.0)
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2", "Cara": "u3"},
+            [_make_song(1, "Alice"), _make_song(2, "Bob")],
+        )
+        code = gm.room_code
+        self.assertEqual(len(code), 4)
+        # Ensure first song is owned by Alice for deterministic check
+        gm._songs[0] = _make_song(1, "Alice")
+
+        # Unknown player rejected
+        payload, err = gm.join_player(code, "Stranger")
+        self.assertIsNone(payload)
+        self.assertIn("Only players", err)
+
+        # Alice & Bob & Cara join
+        alice, err = gm.join_player(code, "Alice")
+        self.assertIsNone(err)
+        bob, err = gm.join_player(code, "Bob")
+        self.assertIsNone(err)
+        cara, err = gm.join_player(code, "Cara")
+        self.assertIsNone(err)
+
+        # Another device cannot claim Alice's seat
+        dup, err = gm.join_player(code, "Alice")
+        self.assertIsNone(dup)
+        self.assertIn("already joined", err)
+
+        # Same token reconnects cleanly
+        reconn, err = gm.join_player(code, "Alice", existing_token=alice["token"])
+        self.assertIsNone(err)
+        self.assertEqual(reconn["token"], alice["token"])
+
+        # Alice votes correctly at t+3s, Bob votes correctly at t+15s, Cara votes wrong at t+2s
+        now[0] = 102.0
+        _, err = gm.submit_vote(code, cara["token"], "Bob")
+        self.assertIsNone(err)
+
+        now[0] = 103.0
+        _, err = gm.submit_vote(code, alice["token"], "Alice")
+        self.assertIsNone(err)
+
+        # Locked vote cannot be changed
+        _, err = gm.submit_vote(code, alice["token"], "Bob")
+        self.assertIn("already locked", err)
+
+        now[0] = 115.0
+        _, err = gm.submit_vote(code, bob["token"], "Alice")
+        self.assertIsNone(err)
+
+        # Before reveal, owner is hidden from player state
+        p_state, err = gm.get_player_state(code, alice["token"])
+        self.assertIsNone(err)
+        self.assertFalse(p_state["revealed"])
+        self.assertNotIn("owner", p_state)
+
+        # Reveal awards speed-based points (Alice faster than Bob, Cara gets 0)
+        res = gm.reveal_round()
+        self.assertEqual(res["owner"], "Alice")
+        self.assertGreater(res["scores"]["Alice"], res["scores"]["Bob"])
+        self.assertEqual(res["scores"]["Bob"], 600)  # 200 + 800 * (1 - 15/30)
+        self.assertEqual(res["scores"]["Cara"], 0)
+
+        # Reveal is idempotent (calling twice does not double points)
+        res2 = gm.reveal_round()
+        self.assertEqual(res2["scores"], res["scores"])
+
+        # Advancing resets round votes & revealed flag
+        gm.advance()
+        host_mp = gm.get_host_round_state()
+        self.assertFalse(host_mp["revealed"])
+        self.assertEqual(host_mp["voted_players"], [])
+
+    def test_song_fuzzy_matching(self) -> None:
+        self.assertTrue(is_song_guess_correct("Bohemian Rhapsody", "Bohemian Rhapsody - Remastered 2011"))
+        self.assertTrue(is_song_guess_correct("bohemian rapsody", "Bohemian Rhapsody"))
+        self.assertTrue(is_song_guess_correct("la boheme", "La Bohème (feat. Someone)"))
+        self.assertFalse(is_song_guess_correct("Yesterday", "Bohemian Rhapsody"))
+
+    def test_dual_mode_hides_song_and_scores_both_independently(self) -> None:
+        now = [100.0]
+        gm = GameManager(rng=random.Random(1), clock=lambda: now[0], scoring_window_seconds=30.0)
+        songs = [
+            Song(player="Alice", title="Bohemian Rhapsody", artist="Queen", uri="spotify:track:1", image="https://img/1.jpg", duration_ms=354_000),
+            Song(player="Bob", title="Imagine", artist="John Lennon", uri="spotify:track:2", duration_ms=180_000),
+            Song(player="Alice", title="Hotel California", artist="Eagles", uri="spotify:track:3", duration_ms=390_000),
+            Song(player="Bob", title="Billie Jean", artist="Michael Jackson", uri="spotify:track:4", duration_ms=294_000),
+            Song(player="Alice", title="Smells Like Teen Spirit", artist="Nirvana", uri="spotify:track:5", duration_ms=301_000),
+        ]
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2"},
+            songs,
+            guess_owner=True,
+            guess_song=True,
+            song_mode="title_only",
+        )
+        code = gm.room_code
+        self.assertEqual(gm.mode_label, "Owner + Title")
+
+        current_song = gm.get_current_song()
+        assert current_song is not None
+
+        # Host & player payloads hide title/artist/image before reveal
+        host_cur = gm.get_current_payload()
+        self.assertIsNone(host_cur["title"])
+        self.assertIsNone(host_cur["artist"])
+        self.assertIsNone(host_cur["image"])
+
+        bob, err = gm.join_player(code, "Bob")
+        self.assertIsNone(err)
+        p_pre, _ = gm.get_player_state(code, bob["token"])
+        self.assertIsNone(p_pre["title"])
+        self.assertEqual(len(p_pre["song_options"]), 4)
+        self.assertIn(current_song.title, p_pre["song_options"])
+
+        # Invalid choice rejected
+        _, err = gm.submit_vote(code, bob["token"], "Not In Options", guess_type="song")
+        self.assertIn("Invalid song choice", err)
+
+        # Bob guesses song fast (t+3s) and owner later (t+15s)
+        now[0] = 103.0
+        _, err = gm.submit_vote(code, bob["token"], current_song.title, guess_type="song")
+        self.assertIsNone(err)
+
+        now[0] = 115.0
+        _, err = gm.submit_vote(code, bob["token"], current_song.player, guess_type="owner")
+        self.assertIsNone(err)
+
+        # Reveal awards both independent speed scores (920 + 600 = 1520)
+        rev = gm.reveal_round()
+        self.assertEqual(rev["title"], current_song.title)
+        self.assertEqual(rev["owner"], current_song.player)
+        self.assertEqual(rev["scores"]["Bob"], 920 + 600)
+
+        p_post, _ = gm.get_player_state(code, bob["token"])
+        self.assertEqual(p_post["title"], current_song.title)
+        self.assertTrue(p_post["my_song_correct"])
+        self.assertTrue(p_post["my_owner_correct"])
+        self.assertEqual(p_post["my_points_earned"], 1520)
+
+    def test_majority_skip_advances_song(self) -> None:
+        gm = GameManager(rng=random.Random(2))
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2", "Cara": "u3"},
+            [_make_song(1, "Alice"), _make_song(2, "Bob")],
+        )
+        code = gm.room_code
+        alice, _ = gm.join_player(code, "Alice")
+        bob, _ = gm.join_player(code, "Bob")
+        gm.join_player(code, "Cara")
+
+        # 3 joined -> majority is 2; skip is blocked before reveal
+        res_early, err_early = gm.vote_skip(code, alice["token"], expected_index=0)
+        self.assertIsNone(res_early)
+        self.assertIn("after the reveal", err_early)
+
+        gm.reveal_round()
+
+        res1, err = gm.vote_skip(code, alice["token"], expected_index=0)
+        self.assertIsNone(err)
+        self.assertFalse(res1["skipped"])
+        self.assertEqual(res1["skip_votes"], 1)
+        self.assertEqual(res1["skip_needed"], 2)
+        self.assertEqual(gm.current_index, 0)
+
+        # Duplicate vote by Alice does not count twice
+        res1_dup, _ = gm.vote_skip(code, alice["token"], expected_index=0)
+        self.assertFalse(res1_dup["skipped"])
+        self.assertEqual(res1_dup["skip_votes"], 1)
+
+        # Second player votes skip -> advances immediately to index 1
+        res2, err = gm.vote_skip(code, bob["token"], expected_index=0)
+        self.assertIsNone(err)
+        self.assertTrue(res2["skipped"])
+        self.assertEqual(gm.current_index, 1)
+
+        # Stale advance with expected_index=0 does NOT double-skip
+        gm.advance(expected_index=0)
+        self.assertEqual(gm.current_index, 1)
+
+        # Late/stale skip vote from round 0 by Cara is ignored and does NOT spill into round 1
+        cara, _ = gm.join_player(code, "Cara", existing_token=gm._joined_by_player["Cara"])
+        gm.reveal_round()
+        res_stale, err = gm.vote_skip(code, cara["token"], expected_index=0)
+        self.assertIsNone(err)
+        self.assertFalse(res_stale["skipped"])
+        self.assertTrue(res_stale["stale"])
+        self.assertEqual(gm.current_index, 1)
+        self.assertEqual(gm.get_host_round_state()["skip_votes"], 0)
+
+    def test_song_modes_artist_only_combined_and_separate(self) -> None:
+        now = [100.0]
+        songs = [
+            Song(player="Alice", title="Track 1", artist="Artist 1", uri="spotify:track:1", duration_ms=100_000),
+            Song(player="Bob", title="Track 2", artist="Artist 2", uri="spotify:track:2", duration_ms=100_000),
+            Song(player="Alice", title="Track 3", artist="Artist 3", uri="spotify:track:3", duration_ms=100_000),
+            Song(player="Bob", title="Track 4", artist="Artist 4", uri="spotify:track:4", duration_ms=100_000),
+        ]
+
+        # 1. both_separate: independent title + artist 4-choice grids
+        gm = GameManager(rng=random.Random(3), clock=lambda: now[0], scoring_window_seconds=30.0)
+        gm.start_new_game({"Alice": "u1"}, songs, guess_owner=False, guess_song=True, song_mode="both_separate")
+        cur = gm.get_current_song()
+        assert cur is not None
+        alice, _ = gm.join_player(gm.room_code, "Alice")
+        state, _ = gm.get_player_state(gm.room_code, alice["token"])
+        self.assertTrue(state["has_song_choice"])
+        self.assertTrue(state["has_artist_choice"])
+        self.assertEqual(len(state["song_options"]), 4)
+        self.assertEqual(len(state["artist_options"]), 4)
+
+        _, err = gm.submit_vote(gm.room_code, alice["token"], cur.title, guess_type="song")
+        self.assertIsNone(err)
+        _, err = gm.submit_vote(gm.room_code, alice["token"], cur.artist, guess_type="artist")
+        self.assertIsNone(err)
+        rev = gm.reveal_round()
+        self.assertEqual(rev["scores"]["Alice"], 2000)
+
+        # 2. artist_only
+        gm2 = GameManager(rng=random.Random(3), clock=lambda: now[0], scoring_window_seconds=30.0)
+        gm2.start_new_game({"Alice": "u1"}, songs, guess_owner=False, guess_song=True, song_mode="artist_only")
+        cur2 = gm2.get_current_song()
+        assert cur2 is not None
+        a2, _ = gm2.join_player(gm2.room_code, "Alice")
+        st2, _ = gm2.get_player_state(gm2.room_code, a2["token"])
+        self.assertFalse(st2["has_song_choice"])
+        self.assertTrue(st2["has_artist_choice"])
+        _, err = gm2.submit_vote(gm2.room_code, a2["token"], cur2.artist, guess_type="artist")
+        self.assertIsNone(err)
+        self.assertEqual(gm2.reveal_round()["scores"]["Alice"], 1000)
+
+        # 3. both_combined
+        gm3 = GameManager(rng=random.Random(3), clock=lambda: now[0], scoring_window_seconds=30.0)
+        gm3.start_new_game({"Alice": "u1"}, songs, guess_owner=False, guess_song=True, song_mode="both_combined")
+        cur3 = gm3.get_current_song()
+        assert cur3 is not None
+        a3, _ = gm3.join_player(gm3.room_code, "Alice")
+        st3, _ = gm3.get_player_state(gm3.room_code, a3["token"])
+        self.assertTrue(st3["has_song_choice"])
+        self.assertFalse(st3["has_artist_choice"])
+        expected_combined = f"{cur3.title} — {cur3.artist}"
+        self.assertIn(expected_combined, st3["song_options"])
+        _, err = gm3.submit_vote(gm3.room_code, a3["token"], expected_combined, guess_type="song")
+        self.assertIsNone(err)
+        self.assertEqual(gm3.reveal_round()["scores"]["Alice"], 1000)
+
+    def test_duplicate_tracks_merge_owners_and_accept_both_votes(self) -> None:
+        now = [100.0]
+        gm = GameManager(rng=random.Random(1), clock=lambda: now[0], scoring_window_seconds=30.0)
+        shared_a = _make_song(1, player="Alice", uri="spotify:track:shared")
+        shared_b = _make_song(1, player="Bob", uri="spotify:track:shared")
+        gm.start_new_game({"Alice": "u1", "Bob": "u2", "Cara": "u3"}, [shared_a, shared_b])
+
+        # Merged into 1 track with both owners
+        self.assertEqual(gm.get_current_payload()["total"], 1)
+        song = gm.get_current_song()
+        assert song is not None
+        self.assertEqual(song.owners, ("Alice", "Bob"))
+        self.assertEqual(song.player, "Alice & Bob")
+
+        alice, _ = gm.join_player(gm.room_code, "Alice")
+        bob, _ = gm.join_player(gm.room_code, "Bob")
+        cara, _ = gm.join_player(gm.room_code, "Cara")
+
+        gm.submit_vote(gm.room_code, alice["token"], "Alice", guess_type="owner")
+        gm.submit_vote(gm.room_code, bob["token"], "Bob", guess_type="owner")
+        gm.submit_vote(gm.room_code, cara["token"], "Cara", guess_type="owner")
+
+        rev = gm.reveal_round()
+        self.assertEqual(rev["owners"], ["Alice", "Bob"])
+        self.assertEqual(rev["scores"]["Alice"], 1000)
+        self.assertEqual(rev["scores"]["Bob"], 1000)
+        self.assertEqual(rev["scores"]["Cara"], 0)
+
+
+class TestPlayerStore(unittest.TestCase):
+    def test_save_load_and_corrupt_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "players.json"
+            store = PlayerStore(path)
+
+            self.assertEqual(store.load(), {})
+
+            expected = {"Alice": "https://open.spotify.com/playlist/1", "O'Neil": "https://open.spotify.com/playlist/2"}
+            store.save(expected)
+            self.assertEqual(store.load(), expected)
+
+            path.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(store.load(), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
