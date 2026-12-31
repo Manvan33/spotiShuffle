@@ -264,7 +264,7 @@ class TestWebApp(unittest.TestCase):
         self.assertFalse(lb_alice["artist_correct"])
         self.assertTrue(lb_alice["owner_correct"])
 
-        # Majority skip (1/1 joined) advances to next song and pauses playback
+        # Majority skip (1/1 joined) advances to next song and starts playback immediately
         skip_res = self.client.post(
             f"/api/room/{code}/skip",
             headers={"X-Player-Token": token},
@@ -272,7 +272,7 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(skip_res.status_code, 200)
         self.assertTrue(skip_res.get_json()["skipped"])
         self.assertEqual(self.game.current_index, 1)
-        self.spotify.pause_playback.assert_called()
+        self.spotify.start_playback.assert_called()
 
 
         # Lyrics are blocked before reveal and returned after reveal
@@ -542,6 +542,72 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(logout_res.status_code, 200)
         self.assertFalse(logout_res.get_json()["connected"])
         self.spotify.clear_cached_token.assert_called()
+
+    def test_server_side_supervisor_auto_reveal_and_auto_advance(self):
+        fake_now = [100.0]
+        gm = GameManager(rng=random.Random(1), clock=lambda: fake_now[0], scoring_window_seconds=30.0)
+        app = create_app(
+            config=Config(players_file=self.store.path),
+            spotify=self.spotify,
+            game=gm,
+            player_store=self.store,
+            start_playback_supervisor=False,
+        )
+        sup = app.playback_supervisor
+        sup._clock = lambda: fake_now[0]
+
+        songs = [
+            Song(player="Alice", title="Song 1", artist="Art 1", uri="spotify:track:s1", duration_ms=180_000),
+            Song(player="Bob", title="Song 2", artist="Art 2", uri="spotify:track:s2", duration_ms=180_000),
+            Song(player="Alice", title="Song 3", artist="Art 3", uri="spotify:track:s3", duration_ms=180_000),
+        ]
+        gm.start_new_game({"Alice": "u1", "Bob": "u2"}, songs, guess_owner=True, guess_song=True)
+        first_uri = gm.get_current_song().uri
+        second_uri = gm.get_next_song_uri()
+
+        # 1. Before deadline: not revealed
+        self.spotify.current_playback.return_value = {
+            "is_playing": True,
+            "progress_ms": 10_000,
+            "item": {"uri": first_uri, "duration_ms": 180_000},
+        }
+        self.assertEqual(sup.tick(), "ok")
+        self.assertFalse(gm.get_host_round_state()["revealed"])
+
+        # 2. Past 30s deadline: server auto-reveals without any host browser
+        fake_now[0] = 131.0
+        self.assertEqual(sup.tick(), "ok")
+        self.assertTrue(gm.get_host_round_state()["revealed"])
+
+        # 3. Spotify naturally moves to second_uri: server advances & queues third track
+        self.spotify.current_playback.return_value = {
+            "is_playing": True,
+            "progress_ms": 1_000,
+            "item": {"uri": second_uri, "duration_ms": 180_000},
+        }
+        fake_now[0] = 135.0
+        self.assertEqual(sup.tick(), "advanced_next_uri")
+        self.assertEqual(gm.current_index, 1)
+        self.assertFalse(gm.get_host_round_state()["revealed"])
+
+        # 4. Track 2 reaches near-end then stops at 0ms: server advances and starts track 3
+        fake_now[0] = 140.0  # past 3.5s grace
+        self.spotify.current_playback.return_value = {
+            "is_playing": True,
+            "progress_ms": 176_000,
+            "item": {"uri": second_uri, "duration_ms": 180_000},
+        }
+        self.assertEqual(sup.tick(), "ok")
+
+        self.spotify.current_playback.return_value = {
+            "is_playing": False,
+            "progress_ms": 0,
+            "item": {"uri": second_uri, "duration_ms": 180_000},
+        }
+        fake_now[0] = 142.0
+        self.assertEqual(sup.tick(), "advanced_track_ended")
+        self.assertEqual(gm.current_index, 2)
+        self.spotify.start_playback.assert_called()
 
 
 if __name__ == "__main__":

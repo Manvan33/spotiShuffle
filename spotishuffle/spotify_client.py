@@ -328,14 +328,58 @@ class SpotifyService:
     def current_playback(self) -> dict[str, Any] | None:
         return self.client.current_playback()
 
-    def start_playback(self, uris: list[str] | None = None) -> None:
-        if uris is None:
-            self.client.start_playback()
-        else:
-            self.client.start_playback(uris=uris)
+    def get_preferred_device_id(self) -> str | None:
+        """Return the active Spotify Connect device id, or the best available fallback."""
+        try:
+            raw_devices = (self.client.devices() or {}).get("devices") or []
+        except Exception:
+            return None
+
+        usable = [
+            dev
+            for dev in raw_devices
+            if isinstance(dev, dict) and dev.get("id") and not dev.get("is_restricted")
+        ]
+        if not usable:
+            return None
+
+        for dev in usable:
+            if dev.get("is_active"):
+                return str(dev["id"])
+
+        return str(usable[0]["id"])
+
+    def start_playback(
+        self,
+        uris: list[str] | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        target_device = device_id or self.get_preferred_device_id()
+        kwargs: dict[str, Any] = {}
+        if target_device:
+            kwargs["device_id"] = target_device
+        if uris is not None:
+            kwargs["uris"] = uris
+
+        try:
+            self.client.start_playback(**kwargs)
+        except Exception:
+            if not target_device:
+                raise
+            # Mobile Spotify Connect devices sometimes require an explicit transfer
+            # after going idle in the background before accepting start_playback.
+            try:
+                self.client.transfer_playback(device_id=target_device, force_play=False)
+            except Exception:
+                pass
+            self.client.start_playback(**kwargs)
 
     def pause_playback(self) -> None:
         self.client.pause_playback()
 
-    def add_to_queue(self, uri: str) -> None:
-        self.client.add_to_queue(uri)
+    def add_to_queue(self, uri: str, device_id: str | None = None) -> None:
+        target_device = device_id or self.get_preferred_device_id()
+        if target_device:
+            self.client.add_to_queue(uri, device_id=target_device)
+        else:
+            self.client.add_to_queue(uri)

@@ -16,16 +16,20 @@
     let currentSongData = null;
     let revealInterval = null;
     let isAutoRevealEnabled = true;
-    let isCurrentlyPlaying = false;
+    let isCurrentlyPlaying = null;
     let pollInterval = null;
     let isTransitioning = false;
     let transitionGraceUntil = 0;
     let toastTimeout = null;
+    let lastRoundResultsKey = null;
+    let lastRoundDeltasKey = null;
+    let lastHostAlbumArtSrc = null;
 
     const els = {
         loading: document.getElementById("loading"),
         songContent: document.getElementById("song-content"),
         finishedContent: document.getElementById("finished-content"),
+        hostFinalStats: document.getElementById("host-final-stats"),
         albumArt: document.getElementById("album-art"),
         songTitle: document.getElementById("song-title"),
         songArtist: document.getElementById("song-artist"),
@@ -59,6 +63,7 @@
     };
 
     let isAdminOpen = false;
+    let lastFinishedStats = null;
 
     function setAdminOpen(open) {
         isAdminOpen = Boolean(open);
@@ -81,10 +86,12 @@
         }, 5000);
     }
 
-    function setPlayPauseButton(playing) {
-        isCurrentlyPlaying = playing;
+    function setPlayPauseButton(playing, force = false) {
+        const next = Boolean(playing);
+        if (!force && next === isCurrentlyPlaying) return;
+        isCurrentlyPlaying = next;
         if (!els.btnPlayPause) return;
-        els.btnPlayPause.innerHTML = playing
+        els.btnPlayPause.innerHTML = next
             ? `${icon("pause")}<span>${t("host.pause")}</span>`
             : `${icon("play")}<span>${t("host.play")}</span>`;
     }
@@ -102,12 +109,80 @@
             revealInterval = null;
         }
         if (els.revealCountdown) {
+            els.revealCountdown.classList.remove("urgent");
             els.revealCountdown.hidden = true;
         }
     }
 
-    function renderRoundResults(results) {
+    function renderHostEndStats(stats) {
+        lastFinishedStats = stats || null;
+        const container = els.hostFinalStats;
+        if (!container) return;
+        container.innerHTML = "";
+        if (!stats || (!stats.rounds_played && (!stats.awards || stats.awards.length === 0))) {
+            container.hidden = true;
+            return;
+        }
+
+        const heading = document.createElement("h3");
+        heading.className = "end-stats-heading";
+        heading.textContent = t("stats.title");
+        container.appendChild(heading);
+
+        const summary = document.createElement("div");
+        summary.className = "stats-summary-bar";
+        for (const [val, label] of [
+            [String(stats.rounds_played || 0), t("stats.rounds")],
+            [String(stats.total_votes || 0), t("stats.votes")],
+            [`${stats.overall_accuracy_pct || 0}%`, t("stats.accuracy")],
+        ]) {
+            const pill = document.createElement("div");
+            pill.className = "stats-metric-pill";
+            const strong = document.createElement("strong");
+            strong.textContent = val;
+            const span = document.createElement("span");
+            span.textContent = label;
+            pill.append(strong, span);
+            summary.appendChild(pill);
+        }
+        container.appendChild(summary);
+
+        const awards = Array.isArray(stats.awards) ? stats.awards : [];
+        if (awards.length > 0) {
+            const grid = document.createElement("div");
+            grid.className = "awards-grid";
+            awards.forEach((award, idx) => {
+                const card = document.createElement("div");
+                card.className = "award-card";
+                card.style.setProperty("--award-idx", String(idx));
+                const icoWrap = document.createElement("div");
+                icoWrap.className = "award-icon";
+                icoWrap.innerHTML = icon(award.icon || "music");
+                const body = document.createElement("div");
+                body.className = "award-body";
+                const titleEl = document.createElement("div");
+                titleEl.className = "award-title";
+                titleEl.textContent = t(`stats.${award.id}.title`);
+                const winnerEl = document.createElement("div");
+                winnerEl.className = "award-winner";
+                winnerEl.textContent = award.player || "";
+                const descEl = document.createElement("div");
+                descEl.className = "award-desc";
+                descEl.textContent = t(`stats.${award.id}.desc`, award.vars || {});
+                body.append(titleEl, winnerEl, descEl);
+                card.append(icoWrap, body);
+                grid.appendChild(card);
+            });
+            container.appendChild(grid);
+        }
+        container.hidden = false;
+    }
+
+    function renderRoundResults(results, force = false) {
         if (!els.roundResults) return;
+        const key = JSON.stringify(results || []);
+        if (!force && key === lastRoundResultsKey) return;
+        lastRoundResultsKey = key;
         els.roundResults.innerHTML = "";
         if (!Array.isArray(results) || results.length === 0) return;
 
@@ -188,6 +263,26 @@
         }
     }
 
+    function syncAutoRevealUI(enabled, remainingS, revealed) {
+        if (typeof enabled === "boolean") {
+            isAutoRevealEnabled = enabled;
+        }
+        els.btnAutoReveal.classList.toggle("active", isAutoRevealEnabled);
+        if (isAutoRevealEnabled && !revealed && typeof remainingS === "number") {
+            els.btnAutoReveal.textContent = t("host.auto_reveal_sec", { s: remainingS });
+            if (els.revealCountdown && els.revealCountdownSec) {
+                els.revealCountdownSec.textContent = `${remainingS}s`;
+                els.revealCountdown.classList.toggle("urgent", remainingS <= 5);
+                els.revealCountdown.hidden = false;
+            }
+        } else {
+            els.btnAutoReveal.textContent = isAutoRevealEnabled
+                ? t("host.auto_reveal_on")
+                : t("host.auto_reveal_off");
+            clearAutoRevealTimer();
+        }
+    }
+
     function renderSong(data) {
         els.loading.style.display = "none";
 
@@ -197,6 +292,10 @@
             stopPolling();
             els.songContent.style.display = "none";
             els.finishedContent.style.display = "block";
+            renderHostEndStats(data.stats);
+            if (isAdminOpen && window.SRConfetti) {
+                window.SRConfetti.launch({ count: 85, durationMs: 2800, originY: 0.25 });
+            }
             return false;
         }
 
@@ -232,18 +331,11 @@
             updateRoundDeltas({});
         }
 
-        if (isAutoRevealEnabled && !data.revealed) {
-            startAutoRevealCountdown();
-        } else {
-            els.btnAutoReveal.textContent = isAutoRevealEnabled
-                ? t("host.auto_reveal_on")
-                : t("host.auto_reveal_off");
-            els.btnAutoReveal.classList.toggle("active", isAutoRevealEnabled);
-        }
+        syncAutoRevealUI(data.auto_reveal_enabled, data.reveal_remaining_s, Boolean(data.revealed));
         return true;
     }
 
-    async function loadCurrentSong() {
+    async function loadCurrentSong({ autoPlay = true } = {}) {
         if (isTransitioning) return;
         isTransitioning = true;
         clearAutoRevealTimer();
@@ -252,35 +344,17 @@
             const data = await response.json();
             if (!renderSong(data)) return;
 
-            transitionGraceUntil = Date.now() + 3500;
-            await playSong();
-            transitionGraceUntil = Date.now() + 3500;
+            if (autoPlay) {
+                transitionGraceUntil = Date.now() + 3500;
+                await playSong();
+                transitionGraceUntil = Date.now() + 3500;
+            }
             if (!pollInterval) {
                 pollInterval = setInterval(checkPlaybackStatus, 1000);
             }
         } catch (err) {
             console.error("Failed to load current song:", err);
             showToast("Failed to load current song.");
-        } finally {
-            isTransitioning = false;
-        }
-    }
-
-    async function jumpToSong(index) {
-        if (isTransitioning) return;
-        isTransitioning = true;
-        try {
-            clearAutoRevealTimer();
-            const response = await fetch("/api/jump", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ index }),
-            });
-            const data = await response.json();
-            renderSong(data);
-            transitionGraceUntil = Date.now() + 3500;
-        } catch (err) {
-            console.error("Error jumping to song:", err);
         } finally {
             isTransitioning = false;
         }
@@ -308,19 +382,34 @@
                 updateScoreboard(data.scores);
             }
             if (
-                typeof data.current_index === "number" &&
-                data.current_index !== currentSongData.internal_index
+                data.finished ||
+                (typeof data.current_index === "number" &&
+                    data.current_index !== currentSongData.internal_index)
             ) {
-                await loadCurrentSong();
+                await loadCurrentSong({ autoPlay: false });
                 return;
             }
+
+            syncAutoRevealUI(
+                data.auto_reveal_enabled,
+                data.reveal_remaining_s,
+                Boolean(data.revealed)
+            );
+
             if (data.revealed) {
                 els.playerBox.classList.add("visible");
                 if (data.revealed_song) {
                     els.songTitle.textContent = data.revealed_song.title;
                     els.songArtist.textContent = data.revealed_song.artist;
                     els.albumArt.hidden = false;
-                    els.albumArt.src = data.revealed_song.image || PLACEHOLDER_ART;
+                    const artSrc = data.revealed_song.image || PLACEHOLDER_ART;
+                    if (artSrc !== lastHostAlbumArtSrc) {
+                        lastHostAlbumArtSrc = artSrc;
+                        els.albumArt.src = artSrc;
+                        els.albumArt.classList.remove("art-revealed");
+                        void els.albumArt.offsetWidth;
+                        els.albumArt.classList.add("art-revealed");
+                    }
                     els.playerName.textContent = data.revealed_song.owner;
                 }
                 renderRoundResults(data.round_results || []);
@@ -339,24 +428,6 @@
             }
 
             setPlayPauseButton(Boolean(data.is_playing));
-
-            if (Date.now() < transitionGraceUntil) {
-                return;
-            }
-
-            if (currentSongData.next_uri && data.uri === currentSongData.next_uri) {
-                await nextSong(true);
-                return;
-            }
-
-            if (
-                typeof data.playing_index === "number" &&
-                data.playing_index !== -1 &&
-                data.playing_index !== currentSongData.internal_index
-            ) {
-                await jumpToSong(data.playing_index);
-                return;
-            }
         } catch (err) {
             console.error("Polling error:", err);
         }
@@ -412,52 +483,23 @@
         }
     }
 
-    function toggleAutoReveal() {
-        isAutoRevealEnabled = !isAutoRevealEnabled;
-        fetch("/api/auto-reveal", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: isAutoRevealEnabled }),
-        }).catch(() => {});
-
-        if (isAutoRevealEnabled) {
-            els.btnAutoReveal.classList.add("active");
-            startAutoRevealCountdown();
-        } else {
-            els.btnAutoReveal.classList.remove("active");
-            els.btnAutoReveal.textContent = t("host.auto_reveal_off");
-            clearAutoRevealTimer();
+    async function toggleAutoReveal() {
+        const nextEnabled = !isAutoRevealEnabled;
+        try {
+            const res = await fetch("/api/auto-reveal", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ enabled: nextEnabled }),
+            });
+            const data = await res.json();
+            syncAutoRevealUI(
+                Boolean(data.auto_reveal_enabled),
+                data.reveal_remaining_s,
+                Boolean(currentSongData?.revealed)
+            );
+        } catch {
+            syncAutoRevealUI(nextEnabled, null, Boolean(currentSongData?.revealed));
         }
-    }
-
-    function startAutoRevealCountdown() {
-        clearAutoRevealTimer();
-        fetch("/api/auto-reveal", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: true }),
-        }).catch(() => {});
-
-        let timeLeft = autoRevealSeconds;
-        els.btnAutoReveal.textContent = t("host.auto_reveal_sec", { s: timeLeft });
-        if (els.revealCountdown && els.revealCountdownSec) {
-            els.revealCountdownSec.textContent = `${timeLeft}s`;
-            els.revealCountdown.hidden = false;
-        }
-
-        revealInterval = setInterval(() => {
-            timeLeft -= 1;
-            if (timeLeft <= 0) {
-                clearAutoRevealTimer();
-                revealPlayer();
-            } else {
-                els.btnAutoReveal.textContent = t("host.auto_reveal_sec", { s: timeLeft });
-                if (els.revealCountdown && els.revealCountdownSec) {
-                    els.revealCountdownSec.textContent = `${timeLeft}s`;
-                    els.revealCountdown.hidden = false;
-                }
-            }
-        }, 1000);
     }
 
     async function nextSong(fromSpotifySkip = false) {
@@ -465,9 +507,6 @@
         isTransitioning = true;
         clearAutoRevealTimer();
         try {
-            if (!fromSpotifySkip) {
-                await fetch("/api/pause", { method: "POST" }).catch(() => {});
-            }
             await fetch("/api/next", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -486,7 +525,6 @@
         isTransitioning = true;
         clearAutoRevealTimer();
         try {
-            await fetch("/api/pause", { method: "POST" }).catch(() => {});
             await fetch("/api/previous", { method: "POST" });
         } finally {
             isTransitioning = false;
@@ -510,7 +548,10 @@
         }
     }
 
-    function updateRoundDeltas(roundPoints = {}, roundOutcomes = {}) {
+    function updateRoundDeltas(roundPoints = {}, roundOutcomes = {}, force = false) {
+        const key = JSON.stringify([roundPoints || {}, roundOutcomes || {}]);
+        if (!force && key === lastRoundDeltasKey) return;
+        lastRoundDeltasKey = key;
         const rows = els.scoreboardList.querySelectorAll(".score-row");
         for (const row of rows) {
             const player = row.dataset.player;
@@ -556,13 +597,17 @@
     }
 
     function updateScoreboard(scores) {
-        const rows = Array.from(els.scoreboardList.querySelectorAll(".score-row"));
+        const currentOrder = Array.from(els.scoreboardList.querySelectorAll(".score-row"));
+        const rows = [...currentOrder];
         for (const row of rows) {
             const player = row.dataset.player;
             if (player in scores) {
                 const valEl = row.querySelector(".score-val");
-                valEl.dataset.rawScore = String(scores[player]);
-                valEl.textContent = formatNumber(scores[player]);
+                const nextRaw = String(scores[player]);
+                if (valEl.dataset.rawScore !== nextRaw) {
+                    valEl.dataset.rawScore = nextRaw;
+                    valEl.textContent = formatNumber(scores[player]);
+                }
             }
         }
 
@@ -572,7 +617,10 @@
             return scoreB - scoreA;
         });
 
-        rows.forEach((row) => els.scoreboardList.appendChild(row));
+        const orderChanged = rows.some((row, idx) => row !== currentOrder[idx]);
+        if (orderChanged) {
+            rows.forEach((row) => els.scoreboardList.appendChild(row));
+        }
     }
 
     // Event bindings
@@ -684,6 +732,15 @@
                 i: currentSongData.index,
                 total: currentSongData.total,
             });
+        }
+        if (lastFinishedStats && els.finishedContent && !els.finishedContent.hidden) {
+            renderHostEndStats(lastFinishedStats);
+        }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && currentSongData) {
+            checkPlaybackStatus();
         }
     });
 

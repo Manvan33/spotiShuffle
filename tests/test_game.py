@@ -437,6 +437,66 @@ class TestGameManager(unittest.TestCase):
         self.assertIn(gm.get_current_song().title, state["song_options"])
         self.assertIn(gm.get_current_song().artist, state["artist_options"])
 
+    def test_end_of_game_stats_and_fun_awards(self) -> None:
+        clock = [0.0]
+        gm = GameManager(rng=random.Random(1), clock=lambda: clock[0])
+        songs = [
+            Song(player="Alice", title="Song A1", artist="Artist A1", uri="spotify:track:s1"),
+            Song(player="Alice", title="Song A2", artist="Artist A2", uri="spotify:track:s2"),
+            Song(player="Bob", title="Song B1", artist="Artist B1", uri="spotify:track:s3"),
+        ]
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2"},
+            songs,
+            guess_owner=True,
+            guess_song=True,
+            song_mode="both_separate",
+        )
+        alice_tok = gm.join_player(gm.room_code, "Alice")[0]["token"]
+        bob_tok = gm.join_player(gm.room_code, "Bob")[0]["token"]
+
+        # Play through all 3 rounds:
+        # - Whenever it's Alice's own song, Alice wrongly guesses Bob (amnesiac_owner)
+        # - Whenever it's Bob's song, Alice claims it's Alice (narcissist)
+        # - Bob always spots the real owner fast (speed_demon, best_fan, hot_streak, sniper)
+        for _ in range(3):
+            song = gm.get_current_song()
+            clock[0] += 1.2
+            gm.submit_vote(gm.room_code, bob_tok, song.owners[0], guess_type="owner")
+            gm.submit_vote(gm.room_code, bob_tok, song.title, guess_type="song")
+            gm.submit_vote(gm.room_code, bob_tok, song.artist, guess_type="artist")
+
+            clock[0] += 3.0
+            if "Alice" in song.owners:
+                gm.submit_vote(gm.room_code, alice_tok, "Bob", guess_type="owner")
+            else:
+                gm.submit_vote(gm.room_code, alice_tok, "Alice", guess_type="owner")
+
+            gm.reveal_round()
+            gm.advance()
+
+        final_state, err = gm.get_player_state(gm.room_code, alice_tok)
+        self.assertIsNone(err)
+        self.assertTrue(final_state["finished"])
+        stats = final_state["stats"]
+        self.assertEqual(stats["rounds_played"], 3)
+        self.assertGreater(stats["total_votes"], 0)
+
+        by_id = {a["id"]: a for a in stats["awards"]}
+        self.assertEqual(by_id["amnesiac_owner"]["player"], "Alice")
+        self.assertEqual(by_id["amnesiac_owner"]["vars"]["n"], 2)
+        self.assertEqual(by_id["narcissist"]["player"], "Alice")
+        self.assertEqual(by_id["narcissist"]["vars"]["n"], 1)
+        self.assertEqual(by_id["speed_demon"]["player"], "Bob")
+        self.assertEqual(by_id["sniper"]["player"], "Bob")
+        self.assertEqual(by_id["blind_test_king"]["player"], "Bob")
+        self.assertEqual(by_id["hot_streak"]["player"], "Bob")
+        self.assertEqual(by_id["hot_streak"]["vars"]["n"], 3)
+        self.assertEqual(by_id["best_fan"]["player"], "Bob")
+        self.assertEqual(by_id["best_fan"]["vars"]["target"], "Alice")
+        self.assertEqual(by_id["best_fan"]["vars"]["n"], 2)
+        self.assertEqual(by_id["open_book"]["player"], "Alice")
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

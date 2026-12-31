@@ -110,8 +110,17 @@
         pLeaderboardBox: document.getElementById("p-leaderboard-box"),
         pLeaderboard: document.getElementById("p-leaderboard"),
         pFinalLeaderboard: document.getElementById("p-final-leaderboard"),
+        pFinalStats: document.getElementById("p-final-stats"),
         btnRejoinNew: document.getElementById("btn-rejoin-new"),
     };
+
+    function setText(el, value) {
+        if (!el) return;
+        const str = String(value ?? "");
+        if (el.textContent !== str) {
+            el.textContent = str;
+        }
+    }
 
     function showError(msg) {
         els.errorBanner.textContent = msg;
@@ -413,6 +422,76 @@
         }
     }
 
+    function renderEndStats(container, stats) {
+        if (!container) return;
+        container.innerHTML = "";
+        if (!stats || (!stats.rounds_played && (!stats.awards || stats.awards.length === 0))) {
+            container.hidden = true;
+            return;
+        }
+
+        const heading = document.createElement("h3");
+        heading.className = "end-stats-heading";
+        heading.textContent = t("stats.title");
+        container.appendChild(heading);
+
+        const summary = document.createElement("div");
+        summary.className = "stats-summary-bar";
+        const metrics = [
+            [String(stats.rounds_played || 0), t("stats.rounds")],
+            [String(stats.total_votes || 0), t("stats.votes")],
+            [`${stats.overall_accuracy_pct || 0}%`, t("stats.accuracy")],
+        ];
+        for (const [val, label] of metrics) {
+            const pill = document.createElement("div");
+            pill.className = "stats-metric-pill";
+            const strong = document.createElement("strong");
+            strong.textContent = val;
+            const span = document.createElement("span");
+            span.textContent = label;
+            pill.append(strong, span);
+            summary.appendChild(pill);
+        }
+        container.appendChild(summary);
+
+        const awards = Array.isArray(stats.awards) ? stats.awards : [];
+        if (awards.length > 0) {
+            const grid = document.createElement("div");
+            grid.className = "awards-grid";
+            awards.forEach((award, idx) => {
+                const card = document.createElement("div");
+                card.className = "award-card";
+                card.style.setProperty("--award-idx", String(idx));
+
+                const icoWrap = document.createElement("div");
+                icoWrap.className = "award-icon";
+                icoWrap.innerHTML = icon(award.icon || "music");
+
+                const body = document.createElement("div");
+                body.className = "award-body";
+
+                const titleEl = document.createElement("div");
+                titleEl.className = "award-title";
+                titleEl.textContent = t(`stats.${award.id}.title`);
+
+                const winnerEl = document.createElement("div");
+                winnerEl.className = "award-winner";
+                winnerEl.textContent = award.player || "";
+
+                const descEl = document.createElement("div");
+                descEl.className = "award-desc";
+                descEl.textContent = t(`stats.${award.id}.desc`, award.vars || {});
+
+                body.append(titleEl, winnerEl, descEl);
+                card.append(icoWrap, body);
+                grid.appendChild(card);
+            });
+            container.appendChild(grid);
+        }
+
+        container.hidden = false;
+    }
+
     function renderSummaryChips(state, showSongChoice, showArtistChoice) {
         els.pSummaryChips.innerHTML = "";
         const addChip = (icoName, label, isCorrect, pts, detail) => {
@@ -579,9 +658,23 @@
         }
     }
 
+    let lastScoreValue = null;
+    let wasRoundRevealed = false;
+    let finishedConfettiFired = false;
+    let roundConfettiIndex = null;
+
+    function triggerScoreBump() {
+        const pill = els.pScore?.closest(".my-score-pill");
+        if (!pill) return;
+        pill.classList.remove("score-bump");
+        void pill.offsetWidth;
+        pill.classList.add("score-bump");
+    }
+
     function renderPlayState(state) {
         lastState = state;
         if (state.waiting) {
+            finishedConfettiFired = false;
             renderWaitingRoom(state);
             return;
         }
@@ -589,19 +682,32 @@
             stopPolling();
             showScreen("finished");
             renderLeaderboard(els.pFinalLeaderboard, state.leaderboard || []);
+            renderEndStats(els.pFinalStats, state.stats);
+            if (!finishedConfettiFired && window.SRConfetti) {
+                finishedConfettiFired = true;
+                window.SRConfetti.launch({ count: 85, durationMs: 2800, originY: 0.25 });
+            }
             return;
         }
 
+        finishedConfettiFired = false;
         showScreen("play");
-        els.pIndex.textContent = state.index;
-        els.pTotal.textContent = state.total;
-        els.pScore.textContent = formatNumber(state.my_score);
+        setText(els.pIndex, state.index);
+        setText(els.pTotal, state.total);
+        const numericScore = Number(state.my_score || 0);
+        if (lastScoreValue !== null && numericScore > lastScoreValue) {
+            triggerScoreBump();
+        }
+        lastScoreValue = numericScore;
+        setText(els.pScore, formatNumber(state.my_score));
 
         const isNewRound = state.index !== lastRoundIndex;
         if (isNewRound) {
             lastRoundIndex = state.index;
+            wasRoundRevealed = false;
             choicesExpandedAfterReveal = false;
             resetRenderCaches();
+            els.pAlbumArt.classList.remove("art-revealed");
             els.lyricsModal.hidden = true;
             els.pLyricsBox.textContent = "";
             els.pLyricsBox.dataset.loadedIndex = "";
@@ -614,10 +720,17 @@
                 const pct = Math.max(0, Math.min(100, (state.reveal_remaining_s / totalS) * 100));
                 els.pRevealSec.textContent = `${state.reveal_remaining_s}s`;
                 if (els.pRevealBar) els.pRevealBar.style.width = `${pct}%`;
+                els.pRevealTimer.classList.toggle("urgent", state.reveal_remaining_s <= 5);
                 els.pRevealTimer.hidden = false;
             } else {
+                els.pRevealTimer.classList.remove("urgent");
                 els.pRevealTimer.hidden = true;
             }
+        }
+
+        const justRevealed = Boolean(state.revealed && !wasRoundRevealed);
+        if (state.revealed) {
+            wasRoundRevealed = true;
         }
 
         const hideSong = Boolean(state.guess_song && !state.revealed);
@@ -630,13 +743,18 @@
                 lastAlbumArtSrc = artSrc;
                 els.pAlbumArt.src = artSrc;
             }
+            if (justRevealed) {
+                els.pAlbumArt.classList.remove("art-revealed");
+                void els.pAlbumArt.offsetWidth;
+                els.pAlbumArt.classList.add("art-revealed");
+            }
         }
         setAmbientArt(state.revealed && state.image ? state.image : null);
 
-        els.pSongTitle.textContent = hideSong ? "???" : state.title;
-        els.pSongArtist.textContent = hideSong ? t("host.guess_song_prompt") : state.artist;
+        setText(els.pSongTitle, hideSong ? "???" : state.title);
+        setText(els.pSongArtist, hideSong ? t("host.guess_song_prompt") : state.artist);
         if (state.revealed && state.owner) {
-            els.pSongOwner.textContent = t("play.added_by", { owner: state.owner });
+            setText(els.pSongOwner, t("play.added_by", { owner: state.owner }));
             els.pSongOwner.hidden = false;
         } else {
             els.pSongOwner.hidden = true;
@@ -781,18 +899,30 @@
         // Reveal banner + summary chips + leaderboard
         if (state.revealed) {
             els.pRevealBanner.hidden = false;
-            els.pRevealBanner.className = "reveal-banner";
-
             const earned = state.my_points_earned || 0;
+            let bannerClass = "reveal-banner wrong";
+            let headlineText = t("play.no_points");
             if (earned > 0) {
-                els.pRevealBanner.classList.add("correct");
-                els.pRevealHeadline.textContent = `+${formatNumber(earned)} ${t("play.pts")}!`;
+                bannerClass = "reveal-banner correct";
+                headlineText = `+${formatNumber(earned)} ${t("play.pts")}!`;
             } else if (!hasOwnerVote && !hasSongVote && !hasArtistVote) {
-                els.pRevealBanner.classList.add("neutral");
-                els.pRevealHeadline.textContent = t("play.round_revealed");
-            } else {
-                els.pRevealBanner.classList.add("wrong");
-                els.pRevealHeadline.textContent = t("play.no_points");
+                bannerClass = "reveal-banner neutral";
+                headlineText = t("play.round_revealed");
+            }
+            if (els.pRevealBanner.className !== bannerClass) {
+                els.pRevealBanner.className = bannerClass;
+            }
+            setText(els.pRevealHeadline, headlineText);
+
+            if (justRevealed && earned > 0 && roundConfettiIndex !== state.index && window.SRConfetti) {
+                const perfect =
+                    (!showSongChoice || state.my_song_correct) &&
+                    (!showArtistChoice || state.my_artist_correct) &&
+                    (!state.guess_owner || state.my_owner_correct);
+                if (perfect) {
+                    roundConfettiIndex = state.index;
+                    window.SRConfetti.launch({ count: 34, durationMs: 1800, originY: 0.35 });
+                }
             }
 
             const summaryKey = JSON.stringify([

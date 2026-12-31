@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import io
 import logging
@@ -9,6 +10,8 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -27,6 +30,16 @@ logger = logging.getLogger(__name__)
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _compute_static_version(static_dir: Path) -> str:
+    """Compute a short content hash of static assets for automatic cache busting."""
+    digest = hashlib.sha256()
+    if static_dir.exists():
+        for path in sorted(p for p in static_dir.rglob("*") if p.is_file()):
+            digest.update(str(path.relative_to(static_dir)).encode("utf-8"))
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:10]
 
 
 def _validate_player_name(name: str) -> str | None:
@@ -93,17 +106,180 @@ def _fetch_lyrics(title: str, artist: str, duration_ms: int = 0) -> str | None:
     return None
 
 
+class PlaybackSupervisor:
+    """Server-side background loop that drives auto-reveal and Spotify track progression.
+
+    Runs independently of the host browser so locking the host's phone never freezes
+    auto-reveal or natural song transitions.
+    """
+
+    def __init__(
+        self,
+        game: GameManager,
+        spotify: SpotifyService,
+        start_playback_fn: Callable[[], str],
+        *,
+        clock: Callable[[], float] | None = None,
+        poll_interval: float = 1.0,
+    ) -> None:
+        self._game = game
+        self._spotify = spotify
+        self._start_playback_fn = start_playback_fn
+        self._clock = clock or time.monotonic
+        self._poll_interval = max(0.25, float(poll_interval))
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._transition_grace_until: float = 0.0
+        self._near_end_index: int | None = None
+
+        self._cached_playback: dict[str, Any] | None = None
+        self._cache_ts: float = 0.0
+        self._cache_error: str | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run,
+                name="songsroulette-playback-supervisor",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def note_transition(self, grace_seconds: float = 3.5) -> None:
+        """Suppress auto-advance briefly while Spotify Connect settles on a new track."""
+        with self._lock:
+            self._transition_grace_until = max(
+                self._transition_grace_until, self._clock() + grace_seconds
+            )
+            self._near_end_index = None
+            self._cache_ts = 0.0
+
+    def get_cached_playback(
+        self, max_age: float = 1.5
+    ) -> tuple[bool, dict[str, Any] | None, str | None]:
+        """Return (hit, playback, error) if the background loop fetched recently."""
+        with self._lock:
+            if self._cache_ts > 0 and (self._clock() - self._cache_ts) <= max_age:
+                return True, self._cached_playback, self._cache_error
+            return False, None, None
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.tick()
+            except Exception as exc:
+                logger.debug("PlaybackSupervisor tick error: %s", exc)
+            self._stop_event.wait(self._poll_interval)
+
+    def tick(self) -> str:
+        """Run one server-side game & playback synchronization step."""
+        if not self._game.is_active_round:
+            with self._lock:
+                self._cached_playback = None
+                self._cache_ts = 0.0
+                self._cache_error = None
+                self._near_end_index = None
+            return "idle"
+
+        # 1. Server-side auto-reveal (works even when host screen is off)
+        self._game.check_auto_reveal()
+
+        # 2. Poll Spotify playback state once per tick
+        try:
+            playback = self._spotify.current_playback()
+            with self._lock:
+                self._cached_playback = playback
+                self._cache_ts = self._clock()
+                self._cache_error = None
+        except Exception as exc:
+            with self._lock:
+                self._cache_error = str(exc)
+                self._cache_ts = self._clock()
+            logger.debug("Supervisor playback poll failed: %s", exc)
+            return "poll_error"
+
+        if not playback:
+            return "no_playback"
+
+        with self._lock:
+            in_grace = self._clock() < self._transition_grace_until
+        if in_grace:
+            return "grace"
+
+        song = self._game.get_current_song()
+        if song is None:
+            return "idle"
+
+        internal_idx = self._game.current_index
+        next_uri = self._game.get_next_song_uri()
+        item = playback.get("item") or {}
+        current_uri = item.get("uri")
+        is_playing = bool(playback.get("is_playing"))
+        progress_ms = int(playback.get("progress_ms") or 0)
+        duration_ms = int(item.get("duration_ms") or 0)
+
+        if current_uri == song.uri and duration_ms > 0 and progress_ms >= max(0, duration_ms - 6000):
+            with self._lock:
+                self._near_end_index = internal_idx
+
+        # Case A: Spotify naturally transitioned to the queued next track
+        if next_uri and current_uri == next_uri:
+            self._game.advance(expected_index=internal_idx)
+            self.note_transition()
+            try:
+                self._start_playback_fn()
+            except Exception as exc:
+                logger.debug("Supervisor queue-next after natural advance failed: %s", exc)
+            return "advanced_next_uri"
+
+        # Case B: User skipped on Spotify to another track in the game queue
+        playing_index = self._game.find_playing_index(current_uri)
+        if playing_index != -1 and playing_index != internal_idx:
+            self._game.jump_to(playing_index)
+            self.note_transition()
+            return "jumped"
+
+        # Case C: Track ended and stopped on Spotify (e.g. last song or device didn't auto-play next)
+        with self._lock:
+            was_near_end = self._near_end_index == internal_idx
+        if current_uri == song.uri and not is_playing and progress_ms == 0 and was_near_end:
+            self._game.advance(expected_index=internal_idx)
+            self.note_transition()
+            if self._game.get_current_song() is not None:
+                try:
+                    self._start_playback_fn()
+                except Exception as exc:
+                    logger.debug("Supervisor start-next after track end failed: %s", exc)
+            return "advanced_track_ended"
+
+        return "ok"
+
+
 def create_app(
     config: Config | None = None,
     spotify: SpotifyService | None = None,
     game: GameManager | None = None,
     player_store: PlayerStore | None = None,
+    *,
+    start_playback_supervisor: bool | None = None,
 ) -> Flask:
     """Create and configure the SpotiShuffle Flask application."""
     cfg = config or Config()
     sp = spotify or SpotifyService(cfg)
     gm = game or GameManager(scoring_window_seconds=cfg.auto_reveal_seconds)
     store = player_store or PlayerStore(cfg.players_file)
+    # Auto-start the server-side playback loop in production (when no mock spotify is injected)
+    should_start_supervisor = (
+        start_playback_supervisor if start_playback_supervisor is not None else (spotify is None)
+    )
 
     app = Flask(
         __name__,
@@ -115,6 +291,13 @@ def create_app(
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["SESSION_COOKIE_SECURE"] = cfg.secure_cookies
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)  # type: ignore[method-assign]
+
+    static_version = _compute_static_version(BASE_DIR / "static")
+
+    @app.url_defaults
+    def _add_static_version(endpoint: str, values: dict[str, Any]) -> None:
+        if endpoint == "static" and "v" not in values:
+            values["v"] = static_version
 
     setup_lock = threading.Lock()
     oauth_lock = threading.Lock()
@@ -368,6 +551,11 @@ def create_app(
             songs_per_player=songs_per_player,
             preserve_lobby=preserve_lobby,
         )
+        supervisor.note_transition()
+        try:
+            _start_current_song_playback()
+        except Exception as exc:
+            logger.debug("Initial server-side playback start skipped: %s", exc)
         selected_total = gm.get_current_payload().get("total", len(all_songs))
         _set_setup_state(
             status="done",
@@ -959,6 +1147,46 @@ def create_app(
             return jsonify({"error": err}), status_code
         return jsonify(payload)
 
+    def _start_current_song_playback() -> str:
+        """Start or resume the current song on Spotify without dropping mobile audio focus."""
+        song = gm.get_current_song()
+        if song is None:
+            return "no_song"
+
+        next_song_uri = gm.get_next_song_uri()
+        current_idx = gm.current_index
+
+        current_playback = sp.current_playback()
+        current_item = (current_playback or {}).get("item")
+        if current_item and current_item.get("uri") == song.uri:
+            if not current_playback.get("is_playing"):
+                sp.start_playback()
+                return "resumed"
+
+            if gm.last_queued_index != current_idx:
+                if next_song_uri:
+                    try:
+                        sp.add_to_queue(next_song_uri)
+                    except Exception:
+                        pass
+                gm.last_queued_index = current_idx
+                return "playing (continued, queued next)"
+            return "playing (continued)"
+
+        uris = [song.uri]
+        if next_song_uri:
+            uris.append(next_song_uri)
+
+        sp.start_playback(uris=uris)
+        gm.last_queued_index = current_idx
+        supervisor.note_transition()
+        return "playing"
+
+    supervisor = PlaybackSupervisor(gm, sp, _start_current_song_playback)
+    app.playback_supervisor = supervisor  # type: ignore[attr-defined]
+    if should_start_supervisor:
+        supervisor.start()
+
     @app.route("/api/room/<room_code>/skip", methods=["POST"])
     def api_room_skip(room_code: str):
         data = request.get_json(silent=True) or {}
@@ -972,10 +1200,14 @@ def create_app(
         if err:
             return jsonify({"error": err}), 400
         if payload and payload.get("skipped"):
+            supervisor.note_transition()
             try:
-                sp.pause_playback()
-            except Exception:
-                pass
+                if gm.get_current_song() is not None:
+                    _start_current_song_playback()
+                else:
+                    sp.pause_playback()
+            except Exception as exc:
+                logger.warning("Playback transition on vote-skip failed: %s", exc)
         return jsonify(payload)
 
     @app.route("/api/current")
@@ -984,35 +1216,12 @@ def create_app(
 
     @app.route("/api/play", methods=["POST"])
     def api_play():
-        song = gm.get_current_song()
-        if song is None:
+        if gm.get_current_song() is None:
             return jsonify({"error": "No song to play"}), 400
 
-        next_song_uri = gm.get_next_song_uri()
-        current_idx = gm.current_index
-
         try:
-            current_playback = sp.current_playback()
-            current_item = (current_playback or {}).get("item")
-            if current_item and current_item.get("uri") == song.uri:
-                if not current_playback.get("is_playing"):
-                    sp.start_playback()
-                    return jsonify({"status": "resumed"})
-
-                if gm.last_queued_index != current_idx:
-                    if next_song_uri:
-                        sp.add_to_queue(next_song_uri)
-                    gm.last_queued_index = current_idx
-                    return jsonify({"status": "playing (continued, queued next)"})
-                return jsonify({"status": "playing (continued)"})
-
-            uris = [song.uri]
-            if next_song_uri:
-                uris.append(next_song_uri)
-
-            sp.start_playback(uris=uris)
-            gm.last_queued_index = current_idx
-            return jsonify({"status": "playing"})
+            status = _start_current_song_playback()
+            return jsonify({"status": status})
         except SpotifyException as exc:
             logger.error("Spotify playback error: %s", exc)
             return jsonify(
@@ -1040,10 +1249,12 @@ def create_app(
         expected_index = data.get("expected_index")
         if expected_index is not None and not _is_strict_int(expected_index):
             return jsonify({"error": "Invalid 'expected_index' parameter"}), 400
+        supervisor.note_transition()
         return jsonify(gm.advance(expected_index=expected_index))
 
     @app.route("/api/previous", methods=["POST"])
     def api_previous():
+        supervisor.note_transition()
         return jsonify(gm.previous())
 
     @app.route("/api/jump", methods=["POST"])
@@ -1052,13 +1263,18 @@ def create_app(
         new_index = data.get("index")
         if not _is_strict_int(new_index):
             return jsonify({"error": "Invalid 'index' parameter"}), 400
+        supervisor.note_transition()
         return jsonify(gm.jump_to(new_index))
 
     @app.route("/api/status")
     def api_status():
         host_mp = gm.get_host_round_state()
         try:
-            playback = sp.current_playback()
+            cache_hit, playback, cache_err = supervisor.get_cached_playback()
+            if cache_hit and cache_err is None:
+                pass
+            else:
+                playback = sp.current_playback()
             if not playback:
                 return jsonify(
                     {

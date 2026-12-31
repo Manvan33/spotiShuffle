@@ -226,6 +226,7 @@ class GameManager:
         self._skip_votes: set[str] = set()
         self._round_song_options: list[str] = []
         self._round_artist_options: list[str] = []
+        self._round_history: dict[int, dict[str, Any]] = {}
 
     def _generate_room_code(self) -> str:
         return "".join(self._rng.choice(ROOM_CODE_ALPHABET) for _ in range(4))
@@ -297,6 +298,26 @@ class GameManager:
             return None
         return max(0, int(round(self._reveal_deadline - self._clock())))
 
+    def _check_auto_reveal_locked(self) -> dict[str, Any] | None:
+        """Automatically reveal the current round once its server-side deadline expires."""
+        if (
+            not self._game_started
+            or not self._auto_reveal_enabled
+            or self._round_revealed
+            or self._reveal_deadline is None
+            or not self._songs
+            or not (0 <= self._current_index < len(self._songs))
+        ):
+            return None
+        if self._clock() >= self._reveal_deadline:
+            return self.reveal_round()
+        return None
+
+    def check_auto_reveal(self) -> dict[str, Any] | None:
+        """Public thread-safe trigger for server-side auto-reveal."""
+        with self._lock:
+            return self._check_auto_reveal_locked()
+
     def start_new_game(
         self,
         players: dict[str, str],
@@ -330,6 +351,7 @@ class GameManager:
             self._song_mode = song_mode
             self._songs_per_player = songs_per_player
             self._game_started = True
+            self._round_history = {}
 
             if preserve_lobby and self._room_code:
                 # Keep the lobby room code and auto-seat players who registered in the lobby
@@ -496,6 +518,15 @@ class GameManager:
             return self._current_index
 
     @property
+    def is_active_round(self) -> bool:
+        with self._lock:
+            return bool(
+                self._game_started
+                and self._songs
+                and 0 <= self._current_index < len(self._songs)
+            )
+
+    @property
     def last_queued_index(self) -> int:
         with self._lock:
             return self._last_queued_index
@@ -520,12 +551,14 @@ class GameManager:
 
     def get_current_payload(self) -> dict[str, Any]:
         with self._lock:
+            self._check_auto_reveal_locked()
             if not self._songs or self._current_index >= len(self._songs):
                 return {
                     "finished": True,
                     "room_code": self._room_code,
                     "guess_owner": self._guess_owner,
                     "guess_song": self._guess_song,
+                    "stats": self._compute_game_stats_locked(),
                 }
 
             song = self._songs[self._current_index]
@@ -553,6 +586,8 @@ class GameManager:
                 "total": len(self._songs),
                 "has_previous": self._current_index > 0,
                 "revealed": self._round_revealed,
+                "auto_reveal_enabled": self._auto_reveal_enabled,
+                "reveal_remaining_s": self._reveal_remaining_locked(),
             }
 
     def advance(self, expected_index: int | None = None) -> dict[str, Any]:
@@ -796,6 +831,16 @@ class GameManager:
                             vote["correct"] = False
                             vote["points"] = 0
 
+                self._round_history[self._current_index] = {
+                    "index": self._current_index,
+                    "title": song.title,
+                    "artist": song.artist,
+                    "owners": list(song.owners),
+                    "owner_votes": {k: dict(v) for k, v in self._owner_votes.items()},
+                    "song_votes": {k: dict(v) for k, v in self._song_votes.items()},
+                    "artist_votes": {k: dict(v) for k, v in self._artist_votes.items()},
+                }
+
             return {
                 "finished": False,
                 "owner": song.player,
@@ -811,6 +856,258 @@ class GameManager:
                 "round_outcomes": self._round_outcomes_by_player_locked(),
                 "scores": dict(self._scores),
             }
+
+    def get_game_stats(self) -> dict[str, Any]:
+        """Return end-of-game summary metrics and fun player awards."""
+        with self._lock:
+            return self._compute_game_stats_locked()
+
+    def _compute_game_stats_locked(self) -> dict[str, Any]:
+        rounds = [self._round_history[idx] for idx in sorted(self._round_history)]
+        rounds_played = len(rounds)
+
+        own_owner_misses: dict[str, int] = {}
+        own_any_misses: dict[str, int] = {}
+        self_claims_wrong: dict[str, int] = {}
+        total_votes_by_player: dict[str, int] = {}
+        correct_votes_by_player: dict[str, int] = {}
+        song_artist_correct: dict[str, int] = {}
+        fastest_correct: tuple[float, str] | None = None
+        owner_spotted_ok: dict[str, int] = {}
+        owner_spotted_total: dict[str, int] = {}
+        fan_pairs: dict[tuple[str, str], int] = {}
+        cur_streak: dict[str, int] = {}
+        best_streak: dict[str, int] = {}
+
+        total_votes = 0
+        total_correct = 0
+        hardest_song: tuple[float, int, str, str] | None = None
+
+        for rd in rounds:
+            owners = set(rd.get("owners") or [])
+            ov_map: dict[str, dict[str, Any]] = rd.get("owner_votes") or {}
+            sv_map: dict[str, dict[str, Any]] = rd.get("song_votes") or {}
+            av_map: dict[str, dict[str, Any]] = rd.get("artist_votes") or {}
+
+            rd_votes = 0
+            rd_correct = 0
+            rd_earned_voters: set[str] = set()
+
+            for vote_map, kind in ((ov_map, "owner"), (sv_map, "song"), (av_map, "artist")):
+                for voter, vote in vote_map.items():
+                    total_votes += 1
+                    rd_votes += 1
+                    total_votes_by_player[voter] = total_votes_by_player.get(voter, 0) + 1
+                    is_ok = bool(vote.get("correct"))
+                    if is_ok:
+                        total_correct += 1
+                        rd_correct += 1
+                        rd_earned_voters.add(voter)
+                        correct_votes_by_player[voter] = correct_votes_by_player.get(voter, 0) + 1
+                        elapsed = float(vote.get("elapsed_s") or 0.0)
+                        if fastest_correct is None or elapsed < fastest_correct[0]:
+                            fastest_correct = (elapsed, voter)
+                        if kind in {"song", "artist"}:
+                            song_artist_correct[voter] = song_artist_correct.get(voter, 0) + 1
+
+            for voter, vote in ov_map.items():
+                guess = str(vote.get("guess") or "")
+                is_ok = bool(vote.get("correct"))
+                if voter in owners:
+                    if not is_ok:
+                        own_owner_misses[voter] = own_owner_misses.get(voter, 0) + 1
+                else:
+                    if guess == voter:
+                        self_claims_wrong[voter] = self_claims_wrong.get(voter, 0) + 1
+                    for owner in owners:
+                        owner_spotted_total[owner] = owner_spotted_total.get(owner, 0) + 1
+                        if is_ok:
+                            owner_spotted_ok[owner] = owner_spotted_ok.get(owner, 0) + 1
+                            if guess == owner:
+                                fan_pairs[(voter, owner)] = fan_pairs.get((voter, owner), 0) + 1
+
+            for owner in owners:
+                missed_own = False
+                if owner in ov_map and not ov_map[owner].get("correct"):
+                    missed_own = True
+                if owner in sv_map and not sv_map[owner].get("correct"):
+                    missed_own = True
+                if owner in av_map and not av_map[owner].get("correct"):
+                    missed_own = True
+                if missed_own:
+                    own_any_misses[owner] = own_any_misses.get(owner, 0) + 1
+
+            for player in self._players:
+                if player in rd_earned_voters:
+                    cur_streak[player] = cur_streak.get(player, 0) + 1
+                    if cur_streak[player] > best_streak.get(player, 0):
+                        best_streak[player] = cur_streak[player]
+                else:
+                    cur_streak[player] = 0
+
+            if rd_votes > 0 and rd_correct < rd_votes:
+                rate = rd_correct / rd_votes
+                cand = (rate, -rd_votes, str(rd.get("title") or ""), str(rd.get("artist") or ""))
+                if hardest_song is None or (cand[0], cand[1]) < (hardest_song[0], hardest_song[1]):
+                    hardest_song = cand
+
+        awards: list[dict[str, Any]] = []
+
+        # 1. Own-playlist amnesiac
+        if own_owner_misses:
+            player, count = max(own_owner_misses.items(), key=lambda kv: (kv[1], kv[0]))
+            awards.append(
+                {
+                    "id": "amnesiac_owner",
+                    "icon": "help",
+                    "player": player,
+                    "vars": {"player": player, "n": count},
+                }
+            )
+        elif own_any_misses:
+            player, count = max(own_any_misses.items(), key=lambda kv: (kv[1], kv[0]))
+            awards.append(
+                {
+                    "id": "amnesiac_track",
+                    "icon": "help",
+                    "player": player,
+                    "vars": {"player": player, "n": count},
+                }
+            )
+
+        # 2. Main character (claimed other people's songs)
+        if self_claims_wrong:
+            player, count = max(self_claims_wrong.items(), key=lambda kv: (kv[1], kv[0]))
+            awards.append(
+                {
+                    "id": "narcissist",
+                    "icon": "user",
+                    "player": player,
+                    "vars": {"player": player, "n": count},
+                }
+            )
+
+        # 3. Fastest fingers
+        if fastest_correct is not None:
+            sec, player = fastest_correct
+            awards.append(
+                {
+                    "id": "speed_demon",
+                    "icon": "zap",
+                    "player": player,
+                    "vars": {"player": player, "s": f"{sec:.1f}"},
+                }
+            )
+
+        # 4. Sharpshooter (best accuracy with >= 3 votes)
+        eligible_acc = [
+            (correct_votes_by_player.get(p, 0) / tot, correct_votes_by_player.get(p, 0), tot, p)
+            for p, tot in total_votes_by_player.items()
+            if tot >= 3 and correct_votes_by_player.get(p, 0) > 0
+        ]
+        if eligible_acc:
+            rate, ok, tot, player = max(eligible_acc, key=lambda x: (x[0], x[1], x[3]))
+            awards.append(
+                {
+                    "id": "sniper",
+                    "icon": "target",
+                    "player": player,
+                    "vars": {"player": player, "pct": int(round(rate * 100)), "ok": ok, "total": tot},
+                }
+            )
+
+        # 5. Music encyclopedia (most titles + artists)
+        if song_artist_correct:
+            player, count = max(song_artist_correct.items(), key=lambda kv: (kv[1], kv[0]))
+            awards.append(
+                {
+                    "id": "blind_test_king",
+                    "icon": "music",
+                    "player": player,
+                    "vars": {"player": player, "n": count},
+                }
+            )
+
+        # 6. Hot streak (>= 2 consecutive rounds)
+        streaks = [(n, p) for p, n in best_streak.items() if n >= 2]
+        if streaks:
+            count, player = max(streaks, key=lambda x: (x[0], x[1]))
+            awards.append(
+                {
+                    "id": "hot_streak",
+                    "icon": "flame",
+                    "player": player,
+                    "vars": {"player": player, "n": count},
+                }
+            )
+
+        # 7. Mystery DJ & Open Book (playlist recognition by others, >= 2 votes)
+        recog = [
+            (owner_spotted_ok.get(o, 0) / tot, owner_spotted_ok.get(o, 0), tot, o)
+            for o, tot in owner_spotted_total.items()
+            if tot >= 2
+        ]
+        mystery_owner: str | None = None
+        if recog:
+            rate, ok, tot, owner = min(recog, key=lambda x: (x[0], -x[2], x[3]))
+            if rate < 0.75:
+                mystery_owner = owner
+                awards.append(
+                    {
+                        "id": "mystery_dj",
+                        "icon": "eyeOff",
+                        "player": owner,
+                        "vars": {"player": owner, "pct": int(round(rate * 100)), "ok": ok, "total": tot},
+                    }
+                )
+            best_rate, best_ok, best_tot, best_owner = max(recog, key=lambda x: (x[0], x[2], x[3]))
+            if best_owner != mystery_owner and best_rate >= 0.6:
+                awards.append(
+                    {
+                        "id": "open_book",
+                        "icon": "eye",
+                        "player": best_owner,
+                        "vars": {
+                            "player": best_owner,
+                            "pct": int(round(best_rate * 100)),
+                            "ok": best_ok,
+                            "total": best_tot,
+                        },
+                    }
+                )
+
+        # 8. #1 Fan (most correct guesses on a specific other player, >= 2)
+        fans = [(cnt, voter, target) for (voter, target), cnt in fan_pairs.items() if cnt >= 2]
+        if fans:
+            count, voter, target = max(fans, key=lambda x: (x[0], x[1], x[2]))
+            awards.append(
+                {
+                    "id": "best_fan",
+                    "icon": "heart",
+                    "player": voter,
+                    "vars": {"player": voter, "target": target, "n": count},
+                }
+            )
+
+        # 9. Hardest track of the night
+        if hardest_song is not None:
+            rate, _, title, artist = hardest_song
+            awards.append(
+                {
+                    "id": "hardest_song",
+                    "icon": "disc",
+                    "player": title,
+                    "vars": {"title": title, "artist": artist, "pct": int(round(rate * 100))},
+                }
+            )
+
+        overall_pct = int(round((total_correct / total_votes) * 100)) if total_votes > 0 else 0
+        return {
+            "rounds_played": rounds_played,
+            "total_votes": total_votes,
+            "overall_accuracy_pct": overall_pct,
+            "awards": awards,
+        }
 
     def _round_outcomes_by_player_locked(self) -> dict[str, dict[str, bool]]:
         """Return per-player correctness flags for active challenges in the current round."""
@@ -947,10 +1244,13 @@ class GameManager:
     def get_host_round_state(self) -> dict[str, Any]:
         """Return multiplayer status for the host screen without leaking guesses before reveal."""
         with self._lock:
+            self._check_auto_reveal_locked()
             song = self.get_current_song()
+            finished = bool(self._game_started and self._songs and self._current_index >= len(self._songs))
             state: dict[str, Any] = {
                 "room_code": self._room_code,
                 "current_index": self._current_index,
+                "finished": finished,
                 "guess_owner": self._guess_owner,
                 "guess_song": self._guess_song,
                 "joined_players": list(self._joined_by_player.keys()),
@@ -982,6 +1282,7 @@ class GameManager:
     def get_player_state(self, code: str, token: str) -> tuple[dict[str, Any] | None, str | None]:
         """Return mobile player state for the lobby or the current round."""
         with self._lock:
+            self._check_auto_reveal_locked()
             if not self._matches_room_locked(code):
                 return None, "Room not found."
 
@@ -1028,6 +1329,7 @@ class GameManager:
                     "me": voter,
                     "my_score": self._scores.get(voter, 0),
                     "leaderboard": leaderboard,
+                    "stats": self._compute_game_stats_locked(),
                 }, None
 
             song = self._songs[self._current_index]

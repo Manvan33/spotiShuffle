@@ -74,15 +74,15 @@
                 </a>
             </div>
 
-            <div id="host-spotify-connected" hidden>
-                <div class="spotify-connected-bar">
+            <div id="host-spotify-connected" class="host-status-box" hidden>
+                <div class="host-status-row host-status-row-primary">
                     <span class="spotify-connected-label">
                         <span class="status-dot online"></span>
                         <span id="host-spotify-name"></span>
                     </span>
                     <button type="button" id="btn-host-spotify-disconnect" class="link-btn" data-i18n="lobby.disconnect">Disconnect</button>
                 </div>
-                <div id="host-device-bar" class="host-device-bar">
+                <div id="host-device-bar" class="host-status-row host-device-row">
                     <span class="host-device-info">
                         <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
                         <span id="host-device-text" data-i18n="setup.host_device_none">No active Spotify device — open Spotify to play</span>

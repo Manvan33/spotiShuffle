@@ -132,7 +132,7 @@
 
 <!-- Step 1C: Waiting Room (once registered in Lobby, before Host starts) -->
 <main id="lobby-waiting-screen" class="card player-card" hidden>
-    <div class="waiting-pulse" aria-hidden="true"></div>
+    <div class="eq-bars eq-bars-lg" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
     <h2 data-i18n="lobby.waiting_title">You're in the Lobby!</h2>
     <p class="muted-text" data-i18n="lobby.waiting_hint">Waiting for the host to start the game...</p>
     <div class="waiting-source-pill">
@@ -151,7 +151,7 @@
 <!-- Step 2: Active Round -->
 <main id="play-screen" class="card player-card" hidden>
     <div class="round-meta">
-        <span><span data-i18n="play.song_counter">Song</span> <strong id="p-index">1</strong> / <span id="p-total">1</span></span>
+        <span style="display: inline-flex; align-items: center; gap: 7px;"><span class="eq-bars" aria-hidden="true"><span></span><span></span><span></span><span></span></span><span data-i18n="play.song_counter">Song</span> <strong id="p-index">1</strong> / <span id="p-total">1</span></span>
         <span class="my-score-pill"><strong id="p-score">0</strong> <span data-i18n="play.pts">pts</span></span>
     </div>
 
@@ -249,6 +249,7 @@
     <h2 data-i18n="host.game_over">Game Over!</h2>
     <p class="muted-text" data-i18n="play.final_standings">Final Standings</p>
     <div id="p-final-leaderboard" class="mobile-leaderboard"></div>
+    <section id="p-final-stats" class="end-stats-section" hidden></section>
     {% if is_host_mode %}
     <a href="{{ url_for('host_setup') }}" style="display: block; margin-top: 20px;">
         <button type="button" style="width: 100%;" data-i18n="host.start_new">Start New Game</button>
