@@ -19,6 +19,7 @@ from spotishuffle.spotify_client import Song
 ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 MAX_ROUND_POINTS = 1000
 MIN_ROUND_POINTS = 200
+DEFAULT_SONGS_PER_PLAYER = 15
 SONG_MODES = ("title_only", "artist_only", "both_combined", "both_separate")
 
 
@@ -32,6 +33,34 @@ def format_owners_label(owners: tuple[str, ...]) -> str:
     if len(owners) == 2:
         return f"{owners[0]} & {owners[1]}"
     return f"{', '.join(owners[:-1])} & {owners[-1]}"
+
+
+def sample_songs_per_player(
+    songs: list[Song],
+    max_per_player: int | None,
+    rng: random.Random,
+) -> list[Song]:
+    """Randomly cap each player's contribution to at most max_per_player tracks."""
+    if max_per_player is None or max_per_player <= 0:
+        return list(songs)
+
+    by_player: dict[str, list[Song]] = {}
+    seen_per_player: dict[str, set[str]] = {}
+    for song in songs:
+        owner = song.owners[0] if song.owners else song.player
+        bucket = by_player.setdefault(owner, [])
+        seen = seen_per_player.setdefault(owner, set())
+        if song.uri not in seen:
+            seen.add(song.uri)
+            bucket.append(song)
+
+    sampled: list[Song] = []
+    for player_songs in by_player.values():
+        if len(player_songs) > max_per_player:
+            sampled.extend(rng.sample(player_songs, max_per_player))
+        else:
+            sampled.extend(player_songs)
+    return sampled
 
 
 def deduplicate_songs(songs: list[Song]) -> list[Song]:
@@ -140,12 +169,15 @@ class GameManager:
         # Game mode options
         self._guess_owner: bool = True
         self._guess_song: bool = False
-        self._song_mode: str = "title_only"
+        self._song_mode: str = "both_separate"
+        self._songs_per_player: int | None = DEFAULT_SONGS_PER_PLAYER
         self._auto_reveal_enabled: bool = False
         self._reveal_deadline: float | None = None
 
-        # Multiplayer room state
-        self._room_code: str = ""
+        # Multiplayer room & pre-game lobby state
+        self._room_code: str = self._generate_room_code()
+        self._game_started: bool = False
+        self._lobby_players: dict[str, dict[str, Any]] = {}
         self._joined_by_player: dict[str, str] = {}  # player_name -> client_token
         self._player_by_token: dict[str, str] = {}   # client_token -> player_name
         self._round_started_at: float = 0.0
@@ -231,15 +263,18 @@ class GameManager:
         *,
         guess_owner: bool = True,
         guess_song: bool = False,
-        song_mode: str = "title_only",
+        song_mode: str = "both_separate",
+        songs_per_player: int | None = None,
+        preserve_lobby: bool = False,
     ) -> None:
         """Reset all game & room state, set modes, generate a room code, and shuffle songs."""
         if not guess_owner and not guess_song:
             guess_owner = True
         if song_mode not in SONG_MODES:
-            song_mode = "title_only"
+            song_mode = "both_separate"
 
-        shuffled = deduplicate_songs(songs)
+        sampled = sample_songs_per_player(songs, songs_per_player, self._rng)
+        shuffled = deduplicate_songs(sampled)
         self._rng.shuffle(shuffled)
         with self._lock:
             self._players = dict(players)
@@ -250,10 +285,116 @@ class GameManager:
             self._guess_owner = bool(guess_owner)
             self._guess_song = bool(guess_song)
             self._song_mode = song_mode
-            self._room_code = self._generate_room_code()
-            self._joined_by_player = {}
-            self._player_by_token = {}
+            self._songs_per_player = songs_per_player
+            self._game_started = True
+
+            if preserve_lobby and self._room_code:
+                # Keep the lobby room code and auto-seat players who registered in the lobby
+                new_joined: dict[str, str] = {}
+                new_by_token: dict[str, str] = {}
+                for name, entry in self._lobby_players.items():
+                    tok = entry.get("client_token")
+                    if name in self._players and tok:
+                        new_joined[name] = tok
+                        new_by_token[tok] = name
+                self._joined_by_player = new_joined
+                self._player_by_token = new_by_token
+                self._lobby_players = {}
+            else:
+                self._room_code = self._generate_room_code()
+                self._joined_by_player = {}
+                self._player_by_token = {}
+                self._lobby_players = {}
+
             self._reset_round_locked()
+
+    @property
+    def game_started(self) -> bool:
+        with self._lock:
+            return self._game_started and len(self._songs) > 0
+
+    def ensure_lobby(self) -> str:
+        """Ensure a lobby room code exists (opening a fresh lobby if a prior game was running)."""
+        with self._lock:
+            if not self._room_code:
+                self._room_code = self._generate_room_code()
+            if self._game_started:
+                self._game_started = False
+                self._lobby_players = {}
+                self._room_code = self._generate_room_code()
+            return self._room_code
+
+    def register_lobby_player(
+        self,
+        code: str,
+        name: str,
+        source_type: str,
+        source_value: str,
+        source_label: str,
+        *,
+        token_info: dict[str, Any] | None = None,
+        spotify_user: str | None = None,
+        existing_token: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Register or update a self-joining player in the pre-game lobby."""
+        with self._lock:
+            if not self._matches_room_locked(code):
+                return None, "Room not found."
+            if self._game_started and self._songs:
+                return None, "Game has already started."
+
+            clean_name = name.strip()
+            if not clean_name:
+                return None, "Please enter your name."
+
+            # If this client already registered under another name, replace that entry
+            if existing_token:
+                for old_name, old_entry in list(self._lobby_players.items()):
+                    if old_entry.get("client_token") == existing_token and old_name != clean_name:
+                        del self._lobby_players[old_name]
+
+            existing_entry = self._lobby_players.get(clean_name)
+            if existing_entry and existing_entry.get("client_token") != existing_token:
+                return None, f"{clean_name} is already registered in the lobby."
+
+            client_token = existing_token or secrets.token_urlsafe(16)
+            self._lobby_players[clean_name] = {
+                "name": clean_name,
+                "source_type": source_type,
+                "source_value": source_value,
+                "source_label": source_label or source_value,
+                "token_info": token_info,
+                "spotify_user": spotify_user,
+                "client_token": client_token,
+            }
+            return {
+                "room_code": self._room_code,
+                "player": clean_name,
+                "token": client_token,
+                "waiting": True,
+                "source_label": source_label or source_value,
+            }, None
+
+    def remove_lobby_player(self, name: str) -> bool:
+        with self._lock:
+            return self._lobby_players.pop(name, None) is not None
+
+    def get_lobby_players_public(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "name": entry["name"],
+                    "source_type": entry["source_type"],
+                    "source_label": entry["source_label"],
+                    "spotify_connected": bool(entry.get("token_info")),
+                    "spotify_user": entry.get("spotify_user"),
+                }
+                for entry in self._lobby_players.values()
+            ]
+
+    def get_lobby_player_entries(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._lobby_players.items()}
 
     @property
     def room_code(self) -> str:
@@ -444,12 +585,15 @@ class GameManager:
 
     def get_room_info(self, code: str) -> dict[str, Any] | None:
         with self._lock:
-            if not self._matches_room_locked(code) or not self._songs:
+            if not self._matches_room_locked(code):
                 return None
+            started = self._game_started and len(self._songs) > 0
             return {
                 "room_code": self._room_code,
-                "players": list(self._players.keys()),
-                "joined_players": list(self._joined_by_player.keys()),
+                "game_started": started,
+                "players": list(self._players.keys()) if started else [],
+                "joined_players": list(self._joined_by_player.keys()) if started else [],
+                "lobby_players": self.get_lobby_players_public(),
                 "guess_owner": self._guess_owner,
                 "guess_song": self._guess_song,
             }
@@ -770,10 +914,24 @@ class GameManager:
             return state
 
     def get_player_state(self, code: str, token: str) -> tuple[dict[str, Any] | None, str | None]:
-        """Return mobile player state for the current round."""
+        """Return mobile player state for the lobby or the current round."""
         with self._lock:
             if not self._matches_room_locked(code):
                 return None, "Room not found."
+
+            if not (self._game_started and self._songs):
+                for entry in self._lobby_players.values():
+                    if entry.get("client_token") == token:
+                        return {
+                            "waiting": True,
+                            "finished": False,
+                            "room_code": self._room_code,
+                            "me": entry["name"],
+                            "source_label": entry["source_label"],
+                            "lobby_players": self.get_lobby_players_public(),
+                        }, None
+                return None, "Session not found. Please join the lobby."
+
             voter = self._player_by_token.get(token)
             if not voter:
                 return None, "Session not found. Please rejoin the room."

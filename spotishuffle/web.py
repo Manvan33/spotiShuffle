@@ -5,24 +5,40 @@ from __future__ import annotations
 import io
 import logging
 import re
+import secrets
 import threading
+import time
 from typing import Any
 
 import requests
 import segno
-from flask import Flask, Response, flash, jsonify, redirect, render_template, request, url_for
+from flask import Flask, Response, flash, jsonify, redirect, render_template, request, session, url_for
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOauthError
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from spotishuffle.config import BASE_DIR, Config
-from spotishuffle.game import SONG_MODES, GameManager, PlayerStore
-from spotishuffle.spotify_client import Song, SpotifyService
+from spotishuffle.game import DEFAULT_SONGS_PER_PLAYER, SONG_MODES, GameManager, PlayerStore
+from spotishuffle.spotify_client import PLAYER_SOURCE_TYPES, Song, SpotifyService
 
 logger = logging.getLogger(__name__)
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_songs_per_player(raw: Any) -> int | None:
+    """Parse songs-per-player setting: positive int, or None for unlimited (0 / 'all')."""
+    if raw is None or raw == "":
+        return DEFAULT_SONGS_PER_PLAYER
+    if isinstance(raw, bool):
+        return DEFAULT_SONGS_PER_PLAYER
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SONGS_PER_PLAYER
+    return None if val <= 0 else val
 
 
 def _fetch_lyrics(title: str, artist: str, duration_ms: int = 0) -> str | None:
@@ -83,9 +99,44 @@ def create_app(
         static_folder=str(BASE_DIR / "static"),
     )
     app.secret_key = cfg.secret_key
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)  # type: ignore[method-assign]
 
     setup_lock = threading.Lock()
+    oauth_lock = threading.Lock()
+    player_oauth_tokens: dict[str, dict[str, Any]] = {}
     lyrics_cache: dict[str, str | None] = {}
+
+    def _get_player_redirect_uri() -> str:
+        if cfg.player_redirect_uri:
+            return cfg.player_redirect_uri
+        return f"{request.host_url.rstrip('/')}/auth/spotify/callback"
+
+    def _get_fresh_player_token(oauth_id: str | None) -> tuple[dict[str, Any] | None, str | None]:
+        if not oauth_id:
+            return None, None
+        with oauth_lock:
+            record = player_oauth_tokens.get(oauth_id)
+            if not record:
+                return None, None
+            token_info = dict(record["token_info"])
+            redirect_uri = record["redirect_uri"]
+            display_name = record.get("display_name")
+
+        expires_at = int(token_info.get("expires_at") or 0)
+        if expires_at and expires_at - int(time.time()) < 60 and token_info.get("refresh_token"):
+            try:
+                oauth = sp.create_player_oauth(redirect_uri=redirect_uri)
+                refreshed = oauth.refresh_access_token(token_info["refresh_token"])
+                if refreshed:
+                    token_info = refreshed
+                    with oauth_lock:
+                        if oauth_id in player_oauth_tokens:
+                            player_oauth_tokens[oauth_id]["token_info"] = token_info
+            except Exception as exc:
+                logger.warning("Failed to refresh player Spotify token: %s", exc)
+                return None, None
+        return token_info, display_name
     setup_state: dict[str, Any] = {
         "status": "idle",
         "step": "",
@@ -104,15 +155,18 @@ def create_app(
             setup_state.update(updates)
 
     def _run_setup_job(
-        players: dict[str, str],
+        player_sources: list[dict[str, Any]],
         *,
         guess_owner: bool = True,
         guess_song: bool = False,
-        song_mode: str = "title_only",
+        song_mode: str = "both_separate",
+        songs_per_player: int | None = DEFAULT_SONGS_PER_PLAYER,
+        preserve_lobby: bool = True,
     ) -> None:
-        total = len(players)
+        total = len(player_sources)
         all_songs: list[Song] = []
         failed_players: list[str] = []
+        players_map: dict[str, str] = {}
 
         if not sp.has_cached_token():
             auth_url = sp.get_authorize_url()
@@ -140,11 +194,17 @@ def create_app(
                 return
             _set_setup_state(auth_url=None)
 
-        for idx, (player, link) in enumerate(players.items(), start=1):
+        for idx, entry in enumerate(player_sources, start=1):
+            player = entry["name"]
+            source_type = entry.get("source_type", "playlist_url")
+            source_value = entry.get("source_value", "")
+            token_info = entry.get("token_info")
+            players_map[player] = source_value or source_type
+
             base_percent = int(((idx - 1) / total) * 90)
             _set_setup_state(
                 status="loading",
-                step=f"Loading playlist {idx}/{total}: {player}",
+                step=f"Loading tracks {idx}/{total}: {player}",
                 detail=f"{len(all_songs)} tracks loaded so far...",
                 percent=max(10, base_percent),
                 completed_players=idx - 1,
@@ -156,20 +216,29 @@ def create_app(
                 running_total = len(all_songs) + player_count
                 _set_setup_state(
                     status="loading",
-                    step=f"Loading playlist {_idx}/{total}: {_player}",
+                    step=f"Loading tracks {_idx}/{total}: {_player}",
                     detail=f"{running_total} tracks loaded so far...",
                     tracks_loaded=running_total,
                 )
 
             try:
-                playlist_songs = sp.fetch_playlist_songs(player, link, on_progress=_on_page)
+                if source_type == "playlist_url" and not token_info:
+                    playlist_songs = sp.fetch_playlist_songs(player, source_value, on_progress=_on_page)
+                else:
+                    playlist_songs = sp.fetch_user_source_songs(
+                        player,
+                        source_type,
+                        source_value,
+                        token_info=token_info,
+                        on_progress=_on_page,
+                    )
                 if not playlist_songs:
                     failed_players.append(f"{player} (no playable tracks)")
                 else:
                     all_songs.extend(playlist_songs)
             except SpotifyOauthError as exc:
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
-                if "invalid_grant" in str(exc):
+                if not token_info and "invalid_grant" in str(exc):
                     cache_file = BASE_DIR / ".cache"
                     if cache_file.exists():
                         cache_file.unlink(missing_ok=True)
@@ -178,19 +247,21 @@ def create_app(
                     step="Spotify authentication failed",
                     detail="",
                     percent=0,
-                    error="Spotify session expired (refresh token revoked). Cache cleared — click Start Game again to re-authenticate.",
+                    error="Spotify session expired (refresh token revoked). Click Start Game again to re-authenticate.",
                 )
                 return
             except SpotifyException as exc:
-                logger.warning("Error loading playlist for %s (%s): %s", player, link, exc)
-                if exc.http_status == 404 and "37i9dQ" in link:
-                    failed_players.append(f"{player} (Spotify-generated playlist not accessible via API)")
+                logger.warning("Error loading source for %s (%s): %s", player, source_value, exc)
+                if exc.http_status == 404 and "37i9dQ" in source_value:
+                    failed_players.append(
+                        f"{player} (Spotify blocks API access to editorial/Wrapped playlists — use Liked Songs or Top Tracks instead)"
+                    )
                 elif exc.http_status == 404:
                     failed_players.append(f"{player} (playlist not found or private)")
                 else:
                     failed_players.append(f"{player} (Spotify error {exc.http_status})")
             except Exception as exc:
-                logger.warning("Error loading playlist for %s (%s): %s", player, link, exc)
+                logger.warning("Error loading source for %s (%s): %s", player, source_value, exc)
                 failed_players.append(player)
 
             _set_setup_state(
@@ -223,27 +294,43 @@ def create_app(
             tracks_loaded=len(all_songs),
         )
         gm.start_new_game(
-            players,
+            players_map,
             all_songs,
             guess_owner=guess_owner,
             guess_song=guess_song,
             song_mode=song_mode,
+            songs_per_player=songs_per_player,
+            preserve_lobby=preserve_lobby,
         )
+        selected_total = gm.get_current_payload().get("total", len(all_songs))
         _set_setup_state(
             status="done",
-            step=f"Loaded {len(all_songs)} tracks!",
+            step=f"Ready with {selected_total} tracks!",
             detail="Starting game...",
             percent=100,
             completed_players=total,
-            tracks_loaded=len(all_songs),
+            tracks_loaded=selected_total,
             warnings=failed_players,
             error=None,
         )
 
     @app.route("/")
     def index():
+        return render_template("landing.html")
+
+    @app.route("/host")
+    def host_setup():
         saved_players = store.load()
-        return render_template("index.html", players=saved_players)
+        room_code = gm.ensure_lobby()
+        join_url = f"{request.host_url.rstrip('/')}/join/{room_code}"
+        return render_template(
+            "index.html",
+            players=saved_players,
+            default_songs_per_player=DEFAULT_SONGS_PER_PLAYER,
+            room_code=room_code,
+            join_url=join_url,
+            lobby_players=gm.get_lobby_players_public(),
+        )
 
     @app.route("/setup", methods=["POST"])
     def setup():
@@ -259,13 +346,14 @@ def create_app(
 
         guess_owner = "guess_owner" in request.form or ("guess_song" not in request.form)
         guess_song = "guess_song" in request.form
-        song_mode = request.form.get("song_mode", "title_only")
+        song_mode = request.form.get("song_mode", "both_separate")
         if song_mode not in SONG_MODES:
-            song_mode = "title_only"
+            song_mode = "both_separate"
+        songs_per_player = _parse_songs_per_player(request.form.get("songs_per_player"))
 
         if not players:
             flash("Please add at least one player with a valid Spotify playlist link.", "error")
-            return redirect(url_for("index"))
+            return redirect(url_for("host_setup"))
 
         store.save(players)
 
@@ -305,7 +393,7 @@ def create_app(
                 "Spotify session expired (refresh token revoked). The stale .cache file was cleared — click Start Game again to re-authenticate.",
                 "error",
             )
-            return redirect(url_for("index"))
+            return redirect(url_for("host_setup"))
 
         if failed_players:
             flash(
@@ -315,7 +403,7 @@ def create_app(
 
         if not all_songs:
             flash("No playable songs were loaded. Check your playlist links and Spotify auth.", "error")
-            return redirect(url_for("index"))
+            return redirect(url_for("host_setup"))
 
         gm.start_new_game(
             players,
@@ -323,6 +411,7 @@ def create_app(
             guess_owner=guess_owner,
             guess_song=guess_song,
             song_mode=song_mode,
+            songs_per_player=songs_per_player,
         )
         return redirect(url_for("game"))
 
@@ -330,29 +419,52 @@ def create_app(
     def api_setup_start():
         data = request.get_json(silent=True) or {}
         raw_players = data.get("players")
+        if raw_players is None:
+            raw_players = []
         if not isinstance(raw_players, list):
             return jsonify({"error": "Invalid 'players' payload"}), 400
 
-        players: dict[str, str] = {}
+        manual_players: dict[str, str] = {}
         for entry in raw_players:
             if not isinstance(entry, dict):
                 continue
             clean_name = str(entry.get("name", "")).strip()
             clean_link = str(entry.get("link", "")).strip()
             if clean_name and clean_link:
-                players[clean_name] = clean_link
+                manual_players[clean_name] = clean_link
+
+        lobby_entries = gm.get_lobby_player_entries()
+        combined_sources: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+
+        for name, l_entry in lobby_entries.items():
+            combined_sources.append(l_entry)
+            seen_names.add(name)
+
+        for name, link in manual_players.items():
+            if name not in seen_names:
+                combined_sources.append(
+                    {
+                        "name": name,
+                        "source_type": "playlist_url",
+                        "source_value": link,
+                        "token_info": None,
+                    }
+                )
+                seen_names.add(name)
 
         guess_owner = bool(data.get("guess_owner", True))
         guess_song = bool(data.get("guess_song", False))
-        song_mode = str(data.get("song_mode", "title_only"))
+        song_mode = str(data.get("song_mode", "both_separate"))
         if song_mode not in SONG_MODES:
-            song_mode = "title_only"
+            song_mode = "both_separate"
+        songs_per_player = _parse_songs_per_player(data.get("songs_per_player"))
         if not guess_owner and not guess_song:
             return jsonify({"error": "Select at least one game mode (Guess Playlist Owner or Guess Song)."}), 400
 
-        if not players:
+        if not combined_sources:
             return jsonify(
-                {"error": "Please add at least one player with a valid Spotify playlist link."}
+                {"error": "Add at least one player (or wait for players to join the lobby)."}
             ), 400
 
         with setup_lock:
@@ -365,7 +477,7 @@ def create_app(
                     "detail": "",
                     "percent": 2,
                     "completed_players": 0,
-                    "total_players": len(players),
+                    "total_players": len(combined_sources),
                     "tracks_loaded": 0,
                     "auth_url": None,
                     "warnings": [],
@@ -373,19 +485,164 @@ def create_app(
                 }
             )
 
-        store.save(players)
+        if manual_players:
+            store.save(manual_players)
         thread = threading.Thread(
             target=_run_setup_job,
-            args=(players,),
+            args=(combined_sources,),
             kwargs={
                 "guess_owner": guess_owner,
                 "guess_song": guess_song,
                 "song_mode": song_mode,
+                "songs_per_player": songs_per_player,
+                "preserve_lobby": True,
             },
             daemon=True,
         )
         thread.start()
-        return jsonify({"status": "started", "total_players": len(players)}), 202
+        return jsonify({"status": "started", "total_players": len(combined_sources)}), 202
+
+    @app.route("/auth/spotify/login")
+    def auth_spotify_login():
+        room = request.args.get("room", "").strip().upper()
+        next_url = request.args.get("next", "").strip()
+        if not next_url or not next_url.startswith("/") or next_url.startswith("//"):
+            next_url = f"/join/{room}" if room else "/"
+
+        state = secrets.token_urlsafe(16)
+        redirect_uri = _get_player_redirect_uri()
+        session["oauth_state"] = state
+        session["oauth_next"] = next_url
+        session["oauth_redirect_uri"] = redirect_uri
+
+        oauth = sp.create_player_oauth(redirect_uri=redirect_uri, state=state)
+        return redirect(oauth.get_authorize_url())
+
+    @app.route("/auth/spotify/callback")
+    def auth_spotify_callback():
+        next_url = session.pop("oauth_next", "/")
+        expected_state = session.pop("oauth_state", None)
+        redirect_uri = session.pop("oauth_redirect_uri", _get_player_redirect_uri())
+
+        if request.args.get("error"):
+            return redirect(f"{next_url}?auth_error=denied")
+
+        code = request.args.get("code")
+        state = request.args.get("state")
+        if not code or (expected_state and state != expected_state):
+            return redirect(f"{next_url}?auth_error=invalid_state")
+
+        try:
+            oauth = sp.create_player_oauth(redirect_uri=redirect_uri)
+            token_info = oauth.get_access_token(code, as_dict=True, check_cache=False)
+            if not token_info or not token_info.get("access_token"):
+                return redirect(f"{next_url}?auth_error=token_failed")
+        except Exception as exc:
+            logger.warning("Player Spotify OAuth callback error: %s", exc)
+            return redirect(f"{next_url}?auth_error=token_failed")
+
+        oauth_id = session.get("spotify_oauth_id") or secrets.token_urlsafe(24)
+        with oauth_lock:
+            player_oauth_tokens[oauth_id] = {
+                "token_info": token_info,
+                "redirect_uri": redirect_uri,
+                "display_name": None,
+            }
+        session["spotify_oauth_id"] = oauth_id
+        return redirect(next_url)
+
+    @app.route("/api/spotify/me")
+    def api_spotify_me():
+        oauth_id = session.get("spotify_oauth_id")
+        token_info, _ = _get_fresh_player_token(oauth_id)
+        if not token_info:
+            return jsonify({"connected": False})
+        try:
+            data = sp.fetch_user_profile_and_playlists(token_info)
+            with oauth_lock:
+                if oauth_id in player_oauth_tokens:
+                    player_oauth_tokens[oauth_id]["display_name"] = data.get("display_name")
+            return jsonify({"connected": True, **data})
+        except Exception as exc:
+            logger.warning("Failed to fetch player Spotify profile/playlists: %s", exc)
+            return jsonify({"connected": False, "error": "Spotify session expired. Please reconnect."})
+
+    @app.route("/api/spotify/logout", methods=["POST"])
+    def api_spotify_logout():
+        oauth_id = session.pop("spotify_oauth_id", None)
+        if oauth_id:
+            with oauth_lock:
+                player_oauth_tokens.pop(oauth_id, None)
+        return jsonify({"connected": False})
+
+    @app.route("/api/lobby/state")
+    def api_lobby_state():
+        room_code = gm.room_code or gm.ensure_lobby()
+        join_url = f"{request.host_url.rstrip('/')}/join/{room_code}"
+        return jsonify(
+            {
+                "room_code": room_code,
+                "join_url": join_url,
+                "game_started": gm.game_started,
+                "lobby_players": gm.get_lobby_players_public(),
+            }
+        )
+
+    @app.route("/api/lobby/player/<path:player_name>", methods=["DELETE"])
+    def api_lobby_remove_player(player_name: str):
+        removed = gm.remove_lobby_player(player_name)
+        return jsonify({"removed": removed, "lobby_players": gm.get_lobby_players_public()})
+
+    @app.route("/api/room/<room_code>/register", methods=["POST"])
+    def api_room_register(room_code: str):
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name", "")).strip()
+        source_type = str(data.get("source_type", "playlist_url")).strip()
+        source_value = str(data.get("source_value", "")).strip()
+        source_label = str(data.get("source_label", "")).strip()
+        existing_token = data.get("token")
+        if existing_token is not None and not isinstance(existing_token, str):
+            existing_token = None
+
+        if not name:
+            return jsonify({"error": "Please enter your name."}), 400
+        if source_type not in PLAYER_SOURCE_TYPES:
+            return jsonify({"error": "Invalid music source type."}), 400
+
+        oauth_id = session.get("spotify_oauth_id")
+        token_info, display_name = _get_fresh_player_token(oauth_id)
+
+        if source_type in {"liked_songs", "top_short", "top_medium", "top_long", "spotify_playlist"}:
+            if not token_info:
+                return jsonify({"error": "Connect your Spotify account to use this source."}), 401
+            if source_type == "spotify_playlist" and not source_value:
+                return jsonify({"error": "Select a Spotify playlist."}), 400
+        elif source_type == "playlist_url":
+            if not source_value:
+                return jsonify({"error": "Paste a Spotify playlist link."}), 400
+
+        default_labels = {
+            "liked_songs": "Liked Songs",
+            "top_short": "Top Tracks (4 weeks)",
+            "top_medium": "Top Tracks (6 months)",
+            "top_long": "Top Tracks (All time)",
+        }
+        final_label = source_label or default_labels.get(source_type, "Spotify Playlist")
+
+        payload, err = gm.register_lobby_player(
+            room_code,
+            name,
+            source_type,
+            source_value,
+            final_label,
+            token_info=token_info,
+            spotify_user=display_name,
+            existing_token=existing_token,
+        )
+        if err:
+            status_code = 409 if "already" in err else 400
+            return jsonify({"error": err}), status_code
+        return jsonify(payload)
 
     @app.route("/api/setup/progress")
     def api_setup_progress():
@@ -395,7 +652,7 @@ def create_app(
     @app.route("/game")
     def game():
         if not gm.has_songs:
-            return redirect(url_for("index"))
+            return redirect(url_for("host_setup"))
         join_url = f"{request.host_url.rstrip('/')}/join/{gm.room_code}"
         return render_template(
             "game.html",
@@ -415,8 +672,8 @@ def create_app(
 
     @app.route("/api/qr.svg")
     def api_qr_svg():
-        if not gm.has_songs or not gm.room_code:
-            return jsonify({"error": "No active game"}), 404
+        if not gm.room_code:
+            return jsonify({"error": "No active room"}), 404
         join_url = f"{request.host_url.rstrip('/')}/join/{gm.room_code}"
         qr = segno.make(join_url)
         buf = io.BytesIO()

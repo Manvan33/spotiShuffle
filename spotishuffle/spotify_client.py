@@ -7,9 +7,19 @@ from dataclasses import dataclass
 from typing import Any
 
 import spotipy
+from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyOAuth
 
 from spotishuffle.config import BASE_DIR, Config
+
+PLAYER_SOURCE_TYPES = (
+    "playlist_url",
+    "spotify_playlist",
+    "liked_songs",
+    "top_short",
+    "top_medium",
+    "top_long",
+)
 
 
 @dataclass(frozen=True)
@@ -76,16 +86,109 @@ class SpotifyService:
         if auth_manager is not None and hasattr(auth_manager, "get_access_token"):
             auth_manager.get_access_token(as_dict=False)
 
-    def fetch_playlist_songs(
+    def create_player_oauth(self, redirect_uri: str, state: str | None = None) -> SpotifyOAuth:
+        """Create an isolated, in-memory SpotifyOAuth instance for a player login."""
+        return SpotifyOAuth(
+            scope=self._config.player_spotify_scope,
+            redirect_uri=redirect_uri,
+            state=state,
+            open_browser=False,
+            cache_handler=MemoryCacheHandler(),
+            show_dialog=True,
+        )
+
+    @staticmethod
+    def client_from_token(token_info: dict[str, Any]) -> spotipy.Spotify:
+        """Create a Spotipy client authenticated with a player's OAuth token."""
+        return spotipy.Spotify(auth=str(token_info["access_token"]))
+
+    def fetch_user_profile_and_playlists(self, token_info: dict[str, Any]) -> dict[str, Any]:
+        """Fetch a connected player's Spotify display name and playlists."""
+        user_client = self.client_from_token(token_info)
+        profile = user_client.current_user() or {}
+        display_name = profile.get("display_name") or profile.get("id") or "Spotify User"
+
+        playlists: list[dict[str, Any]] = []
+        results = user_client.current_user_playlists(limit=50)
+        while results and len(playlists) < 100:
+            for item in results.get("items") or []:
+                if not item or not item.get("id"):
+                    continue
+                owner_info = item.get("owner") or {}
+                owner_id = str(owner_info.get("id") or "")
+                tracks_info = item.get("tracks") or {}
+                playlists.append(
+                    {
+                        "id": str(item["id"]),
+                        "name": str(item.get("name") or "Untitled Playlist"),
+                        "tracks_total": int(tracks_info.get("total") or 0),
+                        "owner": str(owner_info.get("display_name") or owner_id or ""),
+                        "is_spotify_generated": owner_id.lower() == "spotify"
+                        or str(item["id"]).startswith("37i9dQ"),
+                    }
+                )
+            results = user_client.next(results) if results.get("next") else None
+
+        return {
+            "id": str(profile.get("id") or ""),
+            "display_name": str(display_name),
+            "playlists": playlists,
+        }
+
+    def fetch_user_source_songs(
         self,
         player: str,
-        playlist_link: str,
+        source_type: str,
+        source_value: str = "",
+        *,
+        token_info: dict[str, Any] | None = None,
         on_progress: Callable[[int], None] | None = None,
+        max_fetch: int = 300,
     ) -> list[Song]:
-        """Fetch all playable tracks from a Spotify playlist (handles pagination)."""
-        songs: list[Song] = []
-        results = self.client.playlist_items(playlist_link, additional_types=["track"])
+        """Fetch playable tracks from a player's chosen source (playlist, liked songs, or top tracks)."""
+        user_client = self.client_from_token(token_info) if token_info else self.client
 
+        if source_type == "liked_songs":
+            songs: list[Song] = []
+            results = user_client.current_user_saved_tracks(limit=50)
+            while results and len(songs) < max_fetch:
+                for item in results.get("items", []):
+                    song = self._parse_track_item(player, item)
+                    if song is not None:
+                        songs.append(song)
+                        if len(songs) >= max_fetch:
+                            break
+                if on_progress is not None:
+                    on_progress(len(songs))
+                results = user_client.next(results) if results.get("next") else None
+            return songs
+
+        if source_type in {"top_short", "top_medium", "top_long"}:
+            time_range_map = {
+                "top_short": "short_term",
+                "top_medium": "medium_term",
+                "top_long": "long_term",
+            }
+            time_range = time_range_map[source_type]
+            songs = []
+            for offset in (0, 50):
+                results = user_client.current_user_top_tracks(
+                    limit=50, offset=offset, time_range=time_range
+                )
+                items = (results or {}).get("items") or []
+                for track in items:
+                    song = self._parse_raw_track(player, track)
+                    if song is not None:
+                        songs.append(song)
+                if on_progress is not None:
+                    on_progress(len(songs))
+                if len(items) < 50:
+                    break
+            return songs
+
+        # Default: playlist_url or spotify_playlist
+        songs = []
+        results = user_client.playlist_items(source_value, additional_types=["track"])
         while results:
             for item in results.get("items", []):
                 song = self._parse_track_item(player, item)
@@ -93,15 +196,31 @@ class SpotifyService:
                     songs.append(song)
             if on_progress is not None:
                 on_progress(len(songs))
-            results = self.client.next(results) if results.get("next") else None
-
+            results = user_client.next(results) if results.get("next") else None
         return songs
+
+    def fetch_playlist_songs(
+        self,
+        player: str,
+        playlist_link: str,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> list[Song]:
+        """Fetch all playable tracks from a Spotify playlist (handles pagination)."""
+        return self.fetch_user_source_songs(
+            player,
+            "playlist_url",
+            playlist_link,
+            on_progress=on_progress,
+        )
 
     @staticmethod
     def _parse_track_item(player: str, item: dict[str, Any] | None) -> Song | None:
         if not item:
             return None
-        track = item.get("track")
+        return SpotifyService._parse_raw_track(player, item.get("track"))
+
+    @staticmethod
+    def _parse_raw_track(player: str, track: dict[str, Any] | None) -> Song | None:
         if not track:
             return None
 

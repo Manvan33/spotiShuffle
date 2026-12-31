@@ -67,6 +67,54 @@ class TestSpotifyService(unittest.TestCase):
         self.assertIsNone(songs[1].image)
         mock_client.next.assert_called_once_with(page_1)
 
+    def test_fetch_user_source_songs_liked_and_top_tracks(self) -> None:
+        mock_user_client = MagicMock()
+        mock_user_client.current_user_saved_tracks.return_value = {
+            "items": [
+                {
+                    "track": {
+                        "name": "Liked One",
+                        "uri": "spotify:track:liked1",
+                        "is_local": False,
+                        "artists": [{"name": "Fav Artist"}],
+                        "album": {"images": [{"url": "https://img/l1.jpg"}]},
+                        "duration_ms": 180_000,
+                    }
+                }
+            ],
+            "next": None,
+        }
+        mock_user_client.current_user_top_tracks.return_value = {
+            "items": [
+                {
+                    "name": "Top One",
+                    "uri": "spotify:track:top1",
+                    "is_local": False,
+                    "artists": [{"name": "Top Artist"}],
+                    "album": {"images": []},
+                    "duration_ms": 210_000,
+                }
+            ]
+        }
+
+        service = SpotifyService(client=MagicMock())
+        service.client_from_token = MagicMock(return_value=mock_user_client)
+
+        liked = service.fetch_user_source_songs(
+            "Ivan", "liked_songs", token_info={"access_token": "tok"}
+        )
+        self.assertEqual(len(liked), 1)
+        self.assertEqual(liked[0].title, "Liked One")
+
+        top = service.fetch_user_source_songs(
+            "Ivan", "top_medium", token_info={"access_token": "tok"}
+        )
+        self.assertEqual(len(top), 1)
+        self.assertEqual(top[0].title, "Top One")
+        mock_user_client.current_user_top_tracks.assert_called_once_with(
+            limit=50, offset=0, time_range="medium_term"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

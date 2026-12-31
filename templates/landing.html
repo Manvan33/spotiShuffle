@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SongsRoulette</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="landing-page">
+    <header class="landing-top-bar">
+        <div class="lang-switch" role="group" aria-label="Language">
+            <button type="button" data-lang="fr">FR</button>
+            <button type="button" data-lang="en">EN</button>
+        </div>
+        <button type="button" id="btn-open-help" class="secondary icon-btn">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span data-i18n="setup.help">Help</span>
+        </button>
+    </header>
+
+    <main class="landing-main">
+        <div class="landing-hero">
+            <div class="brand-icon brand-icon-lg" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M12 2a10 10 0 0 1 7.07 2.93"/></svg>
+            </div>
+            <h1 class="landing-title">SongsRoulette</h1>
+            <p class="landing-subtitle" data-i18n="setup.subtitle">Blind test &amp; playlist roulette with friends</p>
+        </div>
+
+        <div class="landing-cards">
+            <!-- Host a Game -->
+            <section class="card landing-card landing-card-host">
+                <div class="landing-card-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                </div>
+                <h2 data-i18n="landing.host_title">Host a Game</h2>
+                <p class="muted-text" data-i18n="landing.host_desc">Create a room, connect Spotify playback, invite friends via QR code, and play along.</p>
+                <a href="{{ url_for('host_setup') }}" class="landing-cta-link">
+                    <button type="button" class="start-game-btn icon-btn">
+                        <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                        <span data-i18n="landing.host_cta">Host a Game</span>
+                    </button>
+                </a>
+            </section>
+
+            <!-- Join a Game -->
+            <section class="card landing-card landing-card-join">
+                <div class="landing-card-icon landing-card-icon-muted" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                </div>
+                <h2 data-i18n="landing.join_title">Join a Game</h2>
+                <p class="muted-text" data-i18n="landing.join_desc">Enter a 4-letter room code to add your playlist or Liked Songs and guess on your phone.</p>
+                <form id="landing-join-form" class="landing-join-form" action="{{ url_for('join_page') }}" method="GET">
+                    <input
+                        type="text"
+                        id="landing-room-code"
+                        maxlength="4"
+                        autocomplete="off"
+                        autocapitalize="characters"
+                        placeholder="ABCD"
+                        data-i18n-placeholder="landing.code_placeholder"
+                    >
+                    <button type="submit" class="secondary landing-join-btn" data-i18n="landing.join_cta">Join</button>
+                </form>
+            </section>
+        </div>
+    </main>
+
+    {% include "_help_modal.html" %}
+
+    <script src="{{ url_for('static', filename='js/i18n.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/help.js') }}"></script>
+    <script>
+        (() => {
+            const form = document.getElementById("landing-join-form");
+            const input = document.getElementById("landing-room-code");
+            input?.addEventListener("input", () => {
+                input.value = input.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+            });
+            form?.addEventListener("submit", (event) => {
+                event.preventDefault();
+                const code = (input?.value || "").trim().toUpperCase();
+                window.location.href = code ? `/join/${encodeURIComponent(code)}` : "/join";
+            });
+        })();
+    </script>
+</body>
+</html>

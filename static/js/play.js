@@ -10,9 +10,10 @@
                 "</svg>"
         );
 
-    const STORAGE_KEY = "spotishuffle_player_session";
+    const STORAGE_KEY = "songsroulette_player_session";
 
     const initialRoom = (document.body.dataset.initialRoom || "").trim().toUpperCase();
+    const isHostMode = document.body.dataset.hostMode === "true";
     let activeRoom = initialRoom;
     let playerToken = null;
     let playerName = null;
@@ -28,8 +29,27 @@
         playerBadge: document.getElementById("player-badge"),
         playerBadgeText: document.getElementById("player-badge-text"),
         joinScreen: document.getElementById("join-screen"),
+        lobbyScreen: document.getElementById("lobby-screen"),
+        lobbyWaitingScreen: document.getElementById("lobby-waiting-screen"),
         playScreen: document.getElementById("play-screen"),
         finishedScreen: document.getElementById("play-finished-screen"),
+        spotifyConnectBox: document.getElementById("spotify-connect-box"),
+        btnSpotifyConnect: document.getElementById("btn-spotify-connect"),
+        spotifyConnectedBar: document.getElementById("spotify-connected-bar"),
+        spotifyConnectedName: document.getElementById("spotify-connected-name"),
+        btnSpotifyDisconnect: document.getElementById("btn-spotify-disconnect"),
+        lobbyForm: document.getElementById("lobby-register-form"),
+        lobbyNameInput: document.getElementById("lobby-name-input"),
+        lobbySourceChips: document.getElementById("lobby-source-chips"),
+        lobbyPlaylistPicker: document.getElementById("lobby-playlist-picker"),
+        lobbyPlaylistSelect: document.getElementById("lobby-playlist-select"),
+        lobbySpotifyGenNote: document.getElementById("lobby-spotify-gen-note"),
+        lobbyUrlPicker: document.getElementById("lobby-url-picker"),
+        lobbyUrlInput: document.getElementById("lobby-url-input"),
+        btnLobbySubmit: document.getElementById("btn-lobby-submit"),
+        waitingMySource: document.getElementById("waiting-my-source"),
+        waitingPlayersList: document.getElementById("waiting-players-list"),
+        btnLobbyEdit: document.getElementById("btn-lobby-edit"),
         lookupForm: document.getElementById("room-lookup-form"),
         roomInput: document.getElementById("room-code-input"),
         seatPicker: document.getElementById("seat-picker"),
@@ -125,14 +145,130 @@
         }
     }
 
+    let spotifyConnected = false;
+    let spotifyPlaylists = [];
+    let selectedLobbySource = "playlist_url";
+
     function showScreen(screen) {
         els.joinScreen.hidden = screen !== "join";
+        if (els.lobbyScreen) els.lobbyScreen.hidden = screen !== "lobby";
+        if (els.lobbyWaitingScreen) els.lobbyWaitingScreen.hidden = screen !== "waiting";
         els.playScreen.hidden = screen !== "play";
         els.finishedScreen.hidden = screen !== "finished";
         if (screen !== "play") {
             els.pBottomBar.hidden = true;
             document.body.classList.remove("has-bottom-bar");
             setAmbientArt(null);
+        }
+    }
+
+    function selectLobbySource(sourceType) {
+        selectedLobbySource = sourceType;
+        els.lobbySourceChips?.querySelectorAll(".source-chip").forEach((chip) => {
+            chip.classList.toggle("active", chip.dataset.source === sourceType);
+        });
+        if (els.lobbyPlaylistPicker) {
+            els.lobbyPlaylistPicker.hidden = sourceType !== "spotify_playlist";
+        }
+        if (els.lobbyUrlPicker) {
+            els.lobbyUrlPicker.hidden = sourceType !== "playlist_url";
+        }
+        updateSpotifyGenNote();
+    }
+
+    function updateSpotifyGenNote() {
+        if (!els.lobbySpotifyGenNote || !els.lobbyPlaylistSelect) return;
+        if (selectedLobbySource !== "spotify_playlist") {
+            els.lobbySpotifyGenNote.hidden = true;
+            return;
+        }
+        const opt = els.lobbyPlaylistSelect.selectedOptions[0];
+        els.lobbySpotifyGenNote.hidden = !(opt && opt.dataset.spotifyGenerated === "true");
+    }
+
+    function syncLobbySpotifyUI(profile = null) {
+        spotifyConnected = Boolean(profile && profile.connected);
+        spotifyPlaylists = (profile && Array.isArray(profile.playlists)) ? profile.playlists : [];
+
+        if (els.btnSpotifyConnect && activeRoom) {
+            els.btnSpotifyConnect.href = `/auth/spotify/login?room=${encodeURIComponent(activeRoom)}&next=${encodeURIComponent(`/join/${activeRoom}`)}`;
+        }
+        if (els.spotifyConnectBox) els.spotifyConnectBox.hidden = spotifyConnected;
+        if (els.spotifyConnectedBar) els.spotifyConnectedBar.hidden = !spotifyConnected;
+        if (els.spotifyConnectedName && spotifyConnected) {
+            els.spotifyConnectedName.textContent = t("lobby.connected_as", {
+                name: profile.display_name || "Spotify",
+            });
+        }
+        if (spotifyConnected && els.lobbyNameInput && !els.lobbyNameInput.value.trim() && profile.display_name) {
+            els.lobbyNameInput.value = profile.display_name;
+        }
+
+        els.lobbySourceChips?.querySelectorAll(".source-chip[data-requires-spotify]").forEach((chip) => {
+            chip.disabled = !spotifyConnected;
+            chip.classList.toggle("locked-source", !spotifyConnected);
+        });
+
+        if (els.lobbyPlaylistSelect) {
+            els.lobbyPlaylistSelect.innerHTML = "";
+            const placeholder = document.createElement("option");
+            placeholder.value = "";
+            placeholder.textContent = t("lobby.select_playlist");
+            els.lobbyPlaylistSelect.appendChild(placeholder);
+
+            for (const pl of spotifyPlaylists) {
+                const opt = document.createElement("option");
+                opt.value = pl.id;
+                opt.textContent = `${pl.name} (${pl.tracks_total})`;
+                opt.dataset.playlistName = pl.name;
+                opt.dataset.spotifyGenerated = pl.is_spotify_generated ? "true" : "false";
+                els.lobbyPlaylistSelect.appendChild(opt);
+            }
+        }
+
+        if (spotifyConnected && selectedLobbySource === "playlist_url") {
+            selectLobbySource("liked_songs");
+        } else if (!spotifyConnected) {
+            selectLobbySource("playlist_url");
+        }
+    }
+
+    async function loadSpotifyProfileForLobby() {
+        try {
+            const res = await fetch("/api/spotify/me");
+            const data = await res.json();
+            syncLobbySpotifyUI(data);
+        } catch {
+            syncLobbySpotifyUI(null);
+        }
+    }
+
+    function renderWaitingRoom(state) {
+        showScreen("waiting");
+        if (els.waitingMySource) {
+            els.waitingMySource.textContent = state.source_label || "";
+        }
+        if (els.waitingPlayersList) {
+            els.waitingPlayersList.innerHTML = "";
+            for (const p of state.lobby_players || []) {
+                const row = document.createElement("div");
+                row.className = `score-row${p.name === playerName ? " me-row" : ""}`;
+
+                const left = document.createElement("span");
+                left.className = "score-name";
+                const dot = document.createElement("span");
+                dot.className = "status-dot online";
+                const nameSpan = document.createElement("span");
+                nameSpan.textContent = p.name;
+                left.append(dot, nameSpan);
+
+                const badge = document.createElement("span");
+                badge.className = "lobby-source-badge";
+                badge.textContent = p.source_label || p.source_type;
+
+                row.append(left, badge);
+                els.waitingPlayersList.appendChild(row);
+            }
         }
     }
 
@@ -145,8 +281,14 @@
         lastState = null;
         els.playerBadge.hidden = true;
         els.seatPicker.hidden = true;
-        els.roomInput.value = "";
         showScreen("join");
+        if (isHostMode && initialRoom) {
+            activeRoom = initialRoom;
+            els.roomInput.value = initialRoom;
+            fetchRoomInfo(initialRoom);
+        } else {
+            els.roomInput.value = "";
+        }
     }
 
     function applyGridLayout(container, count) {
@@ -266,6 +408,11 @@
 
             activeRoom = data.room_code;
             els.roomInput.value = activeRoom;
+            if (data.game_started === false && !isHostMode) {
+                showScreen("lobby");
+                await loadSpotifyProfileForLobby();
+                return;
+            }
             renderSeatPicker(data.players, data.joined_players || []);
         } catch (err) {
             console.error("Room lookup error:", err);
@@ -354,6 +501,10 @@
 
     function renderPlayState(state) {
         lastState = state;
+        if (state.waiting) {
+            renderWaitingRoom(state);
+            return;
+        }
         if (state.finished) {
             stopPolling();
             showScreen("finished");
@@ -657,12 +808,104 @@
 
     els.btnRejoinNew.addEventListener("click", leaveToJoinScreen);
 
+    els.lobbySourceChips?.addEventListener("click", (event) => {
+        const chip = event.target.closest(".source-chip");
+        if (!chip || chip.disabled) return;
+        selectLobbySource(chip.dataset.source);
+    });
+
+    els.lobbyPlaylistSelect?.addEventListener("change", updateSpotifyGenNote);
+
+    els.btnSpotifyDisconnect?.addEventListener("click", async () => {
+        await fetch("/api/spotify/logout", { method: "POST" }).catch(() => {});
+        syncLobbySpotifyUI(null);
+    });
+
+    els.btnLobbyEdit?.addEventListener("click", async () => {
+        stopPolling();
+        showScreen("lobby");
+        if (els.lobbyNameInput && playerName) els.lobbyNameInput.value = playerName;
+        if (els.btnLobbySubmit) els.btnLobbySubmit.textContent = t("lobby.update_btn");
+        await loadSpotifyProfileForLobby();
+    });
+
+    els.lobbyForm?.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        clearError();
+        const name = els.lobbyNameInput?.value.trim() || "";
+        if (!name) {
+            showError(t("lobby.err_name"));
+            return;
+        }
+
+        let sourceValue = "";
+        let sourceLabel = "";
+        if (selectedLobbySource === "playlist_url") {
+            sourceValue = els.lobbyUrlInput?.value.trim() || "";
+            if (!sourceValue) {
+                showError(t("lobby.err_source"));
+                return;
+            }
+            sourceLabel = "Spotify Playlist";
+        } else if (selectedLobbySource === "spotify_playlist") {
+            const opt = els.lobbyPlaylistSelect?.selectedOptions[0];
+            sourceValue = opt ? opt.value : "";
+            if (!sourceValue) {
+                showError(t("lobby.err_source"));
+                return;
+            }
+            sourceLabel = opt.dataset.playlistName || "Spotify Playlist";
+        } else {
+            const labelMap = {
+                liked_songs: t("lobby.src_liked"),
+                top_short: t("lobby.src_top_short"),
+                top_medium: t("lobby.src_top_medium"),
+                top_long: t("lobby.src_top_long"),
+            };
+            sourceLabel = labelMap[selectedLobbySource] || selectedLobbySource;
+        }
+
+        try {
+            const res = await fetch(`/api/room/${encodeURIComponent(activeRoom)}/register`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    name,
+                    source_type: selectedLobbySource,
+                    source_value: sourceValue,
+                    source_label: sourceLabel,
+                    token: playerToken,
+                }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                showError(data.error || "Could not join lobby.");
+                return;
+            }
+            activeRoom = data.room_code;
+            playerName = data.player;
+            playerToken = data.token;
+            saveSession(activeRoom, playerName, playerToken);
+            els.playerBadgeText.textContent = `${playerName} · ${activeRoom}`;
+            els.playerBadge.hidden = false;
+            startPolling();
+        } catch (err) {
+            console.error("Lobby registration error:", err);
+            showError("Could not reach the server.");
+        }
+    });
+
     onChange(() => {
         if (lastState) renderPlayState(lastState);
     });
 
     // Auto-reconnect if saved session matches current room, or auto-lookup initial room code
     (async () => {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get("auth_error")) {
+            showError(t("lobby.auth_failed"));
+            window.history.replaceState({}, "", window.location.pathname);
+        }
         const saved = loadSavedSession();
         const targetRoom = initialRoom || (saved ? saved.room : "");
 

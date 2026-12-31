@@ -33,14 +33,21 @@ class TestWebApp(unittest.TestCase):
         self._tmpdir.cleanup()
 
     def test_index_and_empty_setup_redirect(self) -> None:
-        res = self.client.get("/")
+        landing = self.client.get("/")
+        self.assertEqual(landing.status_code, 200)
+        self.assertIn(b"SongsRoulette", landing.data)
+        self.assertIn(b"/host", landing.data)
+        self.assertIn(b"/join", landing.data)
+
+        res = self.client.get("/host")
         self.assertEqual(res.status_code, 200)
-        self.assertIn(b"SpotiShuffle Setup", res.data)
-        self.assertIn(b"How to Play SpotiShuffle", res.data)
+        self.assertIn(b"SongsRoulette", res.data)
+        self.assertIn(b"How to Play SongsRoulette", res.data)
+        self.assertIn(b'name="songs_per_player"', res.data)
 
         res_empty = self.client.post("/setup", data={"player_name": [""], "playlist_link": [""]})
         self.assertEqual(res_empty.status_code, 302)
-        self.assertTrue(res_empty.headers["Location"].endswith("/"))
+        self.assertTrue(res_empty.headers["Location"].endswith("/host"))
 
     def test_setup_game_and_api_flow(self) -> None:
         self.spotify.fetch_playlist_songs.return_value = [
@@ -58,11 +65,14 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(res.status_code, 302)
         self.assertTrue(res.headers["Location"].endswith("/game"))
 
-        # Game page renders cleanly with special characters in player name
+        # Game page renders cleanly with special characters in player name, host player view, and wrench toggle
         game_page = self.client.get("/game")
         self.assertEqual(game_page.status_code, 200)
         self.assertIn(b"data-player=\"O&#39;Neil\"", game_page.data)
-        self.assertIn(b"How to Play SpotiShuffle", game_page.data)
+        self.assertIn(b"How to Play SongsRoulette", game_page.data)
+        self.assertIn(b'id="btn-toggle-admin"', game_page.data)
+        self.assertIn(b'id="host-player-view"', game_page.data)
+        self.assertIn(b'id="host-admin-view"', game_page.data)
 
         # Current song API
         current = self.client.get("/api/current").get_json()
@@ -255,6 +265,110 @@ class TestWebApp(unittest.TestCase):
             lyr = self.client.get("/api/lyrics")
             self.assertEqual(lyr.status_code, 200)
             self.assertEqual(lyr.get_json()["lyrics"], "Imagine all the people")
+
+    def test_lobby_self_registration_oauth_and_transition_to_game(self) -> None:
+        import time
+
+        # 1. Host setup page creates a lobby room code and QR works immediately
+        idx_res = self.client.get("/host")
+        self.assertEqual(idx_res.status_code, 200)
+        lobby = self.client.get("/api/lobby/state").get_json()
+        code = lobby["room_code"]
+        self.assertEqual(len(code), 4)
+        self.assertFalse(lobby["game_started"])
+        self.assertEqual(self.client.get("/api/qr.svg").status_code, 200)
+
+        # 2. Room info before game starts shows lobby mode
+        room_info = self.client.get(f"/api/room/{code}").get_json()
+        self.assertFalse(room_info["game_started"])
+
+        # 3. Trying to register liked_songs without Spotify OAuth returns 401
+        unauth = self.client.post(
+            f"/api/room/{code}/register",
+            json={"name": "Ivan", "source_type": "liked_songs"},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        # 4. Simulate Spotify OAuth login + callback
+        fake_oauth = MagicMock()
+        fake_oauth.get_authorize_url.return_value = "https://accounts.spotify.com/authorize?mock=1"
+        fake_oauth.get_access_token.return_value = {
+            "access_token": "tok_ivan",
+            "expires_at": int(time.time()) + 3600,
+        }
+        self.spotify.create_player_oauth.return_value = fake_oauth
+        self.spotify.fetch_user_profile_and_playlists.return_value = {
+            "id": "ivan123",
+            "display_name": "Ivan",
+            "playlists": [
+                {"id": "pl1", "name": "My Chill Mix", "tracks_total": 42, "owner": "Ivan", "is_spotify_generated": False}
+            ],
+        }
+
+        login_res = self.client.get(f"/auth/spotify/login?room={code}&next=/join/{code}")
+        self.assertEqual(login_res.status_code, 302)
+        with self.client.session_transaction() as sess:
+            state_val = sess["oauth_state"]
+
+        cb_res = self.client.get(f"/auth/spotify/callback?code=abc&state={state_val}")
+        self.assertEqual(cb_res.status_code, 302)
+        self.assertTrue(cb_res.headers["Location"].endswith(f"/join/{code}"))
+
+        me = self.client.get("/api/spotify/me").get_json()
+        self.assertTrue(me["connected"])
+        self.assertEqual(me["display_name"], "Ivan")
+        self.assertEqual(len(me["playlists"]), 1)
+
+        # 5. Player registers in the lobby with Liked Songs
+        reg = self.client.post(
+            f"/api/room/{code}/register",
+            json={"name": "Ivan", "source_type": "liked_songs", "source_label": "Liked Songs"},
+        )
+        self.assertEqual(reg.status_code, 200)
+        reg_data = reg.get_json()
+        ivan_token = reg_data["token"]
+        self.assertTrue(reg_data["waiting"])
+
+        # Waiting state returns waiting=True and lobby players
+        wait_state = self.client.get(
+            f"/api/room/{code}/state",
+            headers={"X-Player-Token": ivan_token},
+        ).get_json()
+        self.assertTrue(wait_state["waiting"])
+        self.assertEqual(wait_state["me"], "Ivan")
+
+        # 6. Host starts game combining lobby player (Ivan) + manual player (Louis)
+        self.spotify.has_cached_token.return_value = True
+        self.spotify.fetch_user_source_songs.return_value = [
+            Song(player="Ivan", title="Liked Track", artist="Artist I", uri="spotify:track:i1", duration_ms=150_000)
+        ]
+        self.spotify.fetch_playlist_songs.return_value = [
+            Song(player="Louis", title="Manual Track", artist="Artist L", uri="spotify:track:l1", duration_ms=160_000)
+        ]
+
+        start_res = self.client.post(
+            "/api/setup/start",
+            json={"players": [{"name": "Louis", "link": "https://open.spotify.com/playlist/abc"}]},
+        )
+        self.assertEqual(start_res.status_code, 202)
+        self.assertEqual(start_res.get_json()["total_players"], 2)
+
+        for _ in range(50):
+            prog = self.client.get("/api/setup/progress").get_json()
+            if prog["status"] in {"done", "error"}:
+                break
+            time.sleep(0.02)
+        self.assertEqual(prog["status"], "done")
+
+        # 7. Ivan's existing token seamlessly transitions from waiting room into active game!
+        active_state = self.client.get(
+            f"/api/room/{code}/state",
+            headers={"X-Player-Token": ivan_token},
+        ).get_json()
+        self.assertFalse(active_state.get("waiting", False))
+        self.assertEqual(active_state["me"], "Ivan")
+        self.assertEqual(active_state["total"], 2)
+        self.assertIn("Louis", active_state["players"])
 
 
 if __name__ == "__main__":

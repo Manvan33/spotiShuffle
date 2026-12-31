@@ -18,9 +18,13 @@ class Config:
     """Application configuration loaded from environment variables."""
 
     spotify_scope: str = "user-modify-playback-state user-read-playback-state"
+    player_spotify_scope: str = (
+        "playlist-read-private playlist-read-collaborative user-library-read user-top-read"
+    )
     spotify_redirect_uri: str = os.getenv(
         "SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"
     )
+    player_redirect_uri: str | None = os.getenv("SPOTIPY_PLAYER_REDIRECT_URI") or None
     players_file: Path = Path(os.getenv("SPOTISHUFFLE_PLAYERS_FILE", str(BASE_DIR / "players.json")))
     host: str = os.getenv("SPOTISHUFFLE_HOST", "127.0.0.1")
     port: int = int(os.getenv("SPOTISHUFFLE_PORT", "5001"))

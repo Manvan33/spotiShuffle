@@ -52,8 +52,24 @@
         awardPoints: document.getElementById("award-points"),
         toastBanner: document.getElementById("toast-banner"),
         joinedSummary: document.getElementById("joined-summary"),
-        btnCopyJoin: document.getElementById("btn-copy-join"),
+        btnToggleAdmin: document.getElementById("btn-toggle-admin"),
+        btnCloseAdmin: document.getElementById("btn-close-admin"),
+        hostPlayerView: document.getElementById("host-player-view"),
+        hostAdminView: document.getElementById("host-admin-view"),
     };
+
+    let isAdminOpen = false;
+
+    function setAdminOpen(open) {
+        isAdminOpen = Boolean(open);
+        if (els.hostAdminView) els.hostAdminView.hidden = !isAdminOpen;
+        if (els.hostPlayerView) els.hostPlayerView.hidden = isAdminOpen;
+        if (els.btnToggleAdmin) {
+            els.btnToggleAdmin.classList.toggle("active", isAdminOpen);
+            els.btnToggleAdmin.setAttribute("aria-pressed", String(isAdminOpen));
+        }
+        document.body.classList.toggle("admin-open", isAdminOpen);
+    }
 
     function showToast(message) {
         if (!els.toastBanner) return;
@@ -569,21 +585,31 @@
         }
     });
 
-    els.btnCopyJoin?.addEventListener("click", async () => {
-        const url = els.btnCopyJoin.dataset.joinUrl;
-        if (!url) return;
-        const label = els.btnCopyJoin.querySelector("span");
-        try {
-            await navigator.clipboard.writeText(url);
-            if (label) {
-                label.textContent = t("host.copied");
-                setTimeout(() => {
-                    label.textContent = t("host.copy_link");
-                }, 1800);
+    els.btnToggleAdmin?.addEventListener("click", () => {
+        setAdminOpen(!isAdminOpen);
+    });
+
+    els.btnCloseAdmin?.addEventListener("click", () => {
+        setAdminOpen(false);
+    });
+
+    document.querySelectorAll(".copy-join-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+            const url = btn.dataset.joinUrl;
+            if (!url) return;
+            const label = btn.querySelector("span");
+            try {
+                await navigator.clipboard.writeText(url);
+                if (label) {
+                    label.textContent = t("host.copied");
+                    setTimeout(() => {
+                        label.textContent = t("host.copy_link");
+                    }, 1800);
+                }
+            } catch {
+                showToast(url);
             }
-        } catch {
-            showToast(url);
-        }
+        });
     });
 
     els.awardPoints.addEventListener("click", (event) => {
@@ -599,6 +625,11 @@
     document.addEventListener("keydown", (event) => {
         const helpModal = document.getElementById("help-modal");
         if (helpModal && !helpModal.hidden) return;
+        if (event.key === "Escape" && isAdminOpen) {
+            setAdminOpen(false);
+            return;
+        }
+        if (!isAdminOpen) return;
         if (["INPUT", "TEXTAREA", "BUTTON"].includes(document.activeElement?.tagName)) return;
 
         if (event.code === "Space") {

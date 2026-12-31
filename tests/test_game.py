@@ -351,6 +351,30 @@ class TestGameManager(unittest.TestCase):
         self.assertEqual(rev["scores"]["Bob"], 1000)
         self.assertEqual(rev["scores"]["Cara"], 0)
 
+    def test_songs_per_player_limit(self) -> None:
+        alice_songs = [_make_song(i, player="Alice", uri=f"spotify:track:a{i}") for i in range(25)]
+        bob_songs = [_make_song(i, player="Bob", uri=f"spotify:track:b{i}") for i in range(20)]
+
+        gm = GameManager(rng=random.Random(10))
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2"},
+            alice_songs + bob_songs,
+            songs_per_player=15,
+        )
+        self.assertEqual(gm.get_current_payload()["total"], 30)
+        alice_count = sum(1 for s in gm._songs if "Alice" in s.owners)
+        bob_count = sum(1 for s in gm._songs if "Bob" in s.owners)
+        self.assertEqual(alice_count, 15)
+        self.assertEqual(bob_count, 15)
+
+        # None / 0 includes all tracks
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2"},
+            alice_songs + bob_songs,
+            songs_per_player=None,
+        )
+        self.assertEqual(gm.get_current_payload()["total"], 45)
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

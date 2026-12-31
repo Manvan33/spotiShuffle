@@ -1,6 +1,6 @@
-# SpotiShuffle
+# SongsRoulette
 
-A local Spotify party game / blind-test web app (and CLI) that merges and shuffles multiple players' Spotify playlists, plays tracks on your active Spotify device, and lets you guess who added each song while tracking scores.
+A Spotify party game / blind-test web app (and CLI) that merges and shuffles multiple players' Spotify playlists, plays tracks on your active Spotify device, and lets everyone guess who added each song (and/or the song title & artist) from their phone while tracking speed-based scores.
 
 ## Features
 

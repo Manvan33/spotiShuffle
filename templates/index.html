@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SpotiShuffle - Setup</title>
+    <title>SongsRoulette - Setup</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
 <body class="setup-page">
@@ -19,8 +19,16 @@
         </a>
     </div>
 
-    <div class="page-header">
-        <h1 data-i18n="setup.title">SpotiShuffle Setup</h1>
+    <header class="setup-header">
+        <a href="{{ url_for('index') }}" class="brand-lockup brand-link">
+            <div class="brand-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><path d="M12 2a10 10 0 0 1 7.07 2.93"/></svg>
+            </div>
+            <div>
+                <h1 class="brand-heading" data-i18n="setup.title">SongsRoulette</h1>
+                <p class="brand-subtitle" data-i18n="setup.subtitle">Blind test &amp; playlist roulette with friends</p>
+            </div>
+        </a>
         <div class="header-actions">
             <div class="lang-switch" role="group" aria-label="Language">
                 <button type="button" data-lang="fr">FR</button>
@@ -31,7 +39,7 @@
                 <span data-i18n="setup.help">Help</span>
             </button>
         </div>
-    </div>
+    </header>
 
     {% with messages = get_flashed_messages(with_categories=true) %}
         {% if messages %}
@@ -45,55 +53,116 @@
 
     <div id="setup-error" class="flash flash-error" hidden></div>
 
-    <form id="setup-form" action="{{ url_for('setup') }}" method="POST">
-        <div id="players-container">
-            {% if players %}
-                {% for name, link in players.items() %}
-                <div class="player-row">
-                    <input type="text" name="player_name" placeholder="Player Name" data-i18n-placeholder="setup.player_placeholder" value="{{ name }}" required>
-                    <input type="url" name="playlist_link" placeholder="Spotify Playlist Link" data-i18n-placeholder="setup.playlist_placeholder" value="{{ link }}" required>
-                    <button type="button" class="danger-icon" title="Remove player" aria-label="Remove player">&times;</button>
+    <form id="setup-form" action="{{ url_for('setup') }}" method="POST" novalidate>
+        <!-- Card 0: Pre-Game Lobby (QR Code + Self-Registered Players) -->
+        <section class="card setup-card lobby-card">
+            <div class="section-header">
+                <div class="section-title-group">
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                    <h2 data-i18n="setup.lobby_title">Invite Players (Lobby)</h2>
                 </div>
-                {% endfor %}
-            {% else %}
-                <div class="player-row">
-                    <input type="text" name="player_name" placeholder="Player Name" data-i18n-placeholder="setup.player_placeholder" required>
-                    <input type="url" name="playlist_link" placeholder="Spotify Playlist Link" data-i18n-placeholder="setup.playlist_placeholder" required>
-                    <button type="button" class="danger-icon" title="Remove player" aria-label="Remove player">&times;</button>
-                </div>
-                <div class="player-row">
-                    <input type="text" name="player_name" placeholder="Player Name" data-i18n-placeholder="setup.player_placeholder">
-                    <input type="url" name="playlist_link" placeholder="Spotify Playlist Link" data-i18n-placeholder="setup.playlist_placeholder">
-                    <button type="button" class="danger-icon" title="Remove player" aria-label="Remove player">&times;</button>
-                </div>
-            {% endif %}
-        </div>
+                <span class="room-pill"><span data-i18n="host.room">Room</span>: <strong id="lobby-room-code">{{ room_code }}</strong></span>
+            </div>
 
-        <div class="mode-selector card">
-            <h2 data-i18n="setup.game_mode">Game Mode</h2>
-            <p class="muted-text" style="margin-bottom: 12px;" data-i18n="setup.mode_hint">Choose one or both challenges:</p>
+            <div class="lobby-grid">
+                <div class="lobby-qr-box">
+                    <img class="qr-image qr-image-sm" src="{{ url_for('api_qr_svg') }}" alt="QR code to join lobby {{ room_code }}">
+                    <div class="lobby-qr-meta">
+                        <p class="muted-text lobby-desc" data-i18n="setup.lobby_desc">Players scan the QR code to connect Spotify and pick a playlist, Liked Songs, or Top Tracks.</p>
+                        <button type="button" id="btn-copy-lobby" class="secondary copy-join-btn icon-btn" data-join-url="{{ join_url }}">
+                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                            <span data-i18n="host.copy_link">Copy Join Link</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="lobby-joined-box">
+                    <div id="lobby-players-list" class="lobby-players-list"></div>
+                    <p id="lobby-empty-hint" class="muted-text lobby-empty" data-i18n="setup.lobby_empty">No players joined via QR yet — you can also add players manually below.</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- Card 1: Manual Players & Playlists -->
+        <section class="card setup-card">
+            <div class="section-header">
+                <div class="section-title-group">
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                    <h2 data-i18n="setup.manual_title">Add Players Manually (Optional)</h2>
+                </div>
+                <span id="players-count-pill" class="count-pill">{{ players|length if players else 2 }}</span>
+            </div>
+
+            <div id="players-container" class="players-list">
+                {% if players %}
+                    {% for name, link in players.items() %}
+                    <div class="player-row">
+                        <span class="player-row-num">{{ loop.index }}</span>
+                        <input type="text" class="input-name" name="player_name" placeholder="Player name" data-i18n-placeholder="setup.player_placeholder" value="{{ name }}">
+                        <input type="url" class="input-link" name="playlist_link" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder" value="{{ link }}">
+                        <button type="button" class="icon-remove-btn" title="Remove player" aria-label="Remove player">
+                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                        </button>
+                    </div>
+                    {% endfor %}
+                {% else %}
+                    <div class="player-row">
+                        <span class="player-row-num">1</span>
+                        <input type="text" class="input-name" name="player_name" placeholder="Player name" data-i18n-placeholder="setup.player_placeholder">
+                        <input type="url" class="input-link" name="playlist_link" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder">
+                        <button type="button" class="icon-remove-btn" title="Remove player" aria-label="Remove player">
+                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                        </button>
+                    </div>
+                {% endif %}
+            </div>
+
+            <button type="button" id="btn-add-player" class="add-player-btn icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span data-i18n="setup.add_player">Add Player</span>
+            </button>
+        </section>
+
+        <!-- Card 2: Game Settings (Mode + Tracks per Player) -->
+        <section class="card setup-card">
+            <div class="section-header">
+                <div class="section-title-group">
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                    <h2 data-i18n="setup.settings_title">Game Settings</h2>
+                </div>
+            </div>
+
+            <p class="muted-text setup-hint" data-i18n="setup.mode_hint">Choose one or both challenges:</p>
             <div class="mode-options">
                 <label class="mode-option">
                     <input type="checkbox" id="opt-guess-owner" name="guess_owner" checked>
-                    <span>
+                    <span class="mode-option-icon" aria-hidden="true">
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                    </span>
+                    <span class="mode-option-text">
                         <strong data-i18n="setup.mode_owner">Guess Playlist Owner</strong>
                         <small data-i18n="setup.mode_owner_desc">Guess which player added the song</small>
                     </span>
                 </label>
                 <label class="mode-option">
                     <input type="checkbox" id="opt-guess-song" name="guess_song">
-                    <span>
+                    <span class="mode-option-icon" aria-hidden="true">
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                    </span>
+                    <span class="mode-option-text">
                         <strong data-i18n="setup.mode_song">Guess Song</strong>
                         <small data-i18n="setup.mode_song_desc">Blind test: hides cover, title &amp; artist until reveal</small>
                     </span>
                 </label>
             </div>
 
+            <input type="hidden" name="song_mode" value="both_separate">
+            {# Other song_mode options kept commented for potential future use:
             <div id="song-mode-panel" class="song-mode-panel" hidden>
-                <p class="muted-text" style="margin: 12px 0 8px;" data-i18n="setup.song_sub_hint">What should players guess for the song?</p>
+                <p class="muted-text setup-sub-hint" data-i18n="setup.song_sub_hint">What should players guess for the song?</p>
                 <div class="song-mode-grid">
                     <label class="sub-mode-option">
-                        <input type="radio" name="song_mode" value="title_only" checked>
+                        <input type="radio" name="song_mode" value="title_only">
                         <span data-i18n="setup.song_title_only">Title only</span>
                     </label>
                     <label class="sub-mode-option">
@@ -105,16 +174,41 @@
                         <span data-i18n="setup.song_both_combined">Title + Artist (same guess)</span>
                     </label>
                     <label class="sub-mode-option">
-                        <input type="radio" name="song_mode" value="both_separate">
+                        <input type="radio" name="song_mode" value="both_separate" checked>
                         <span data-i18n="setup.song_both_separate">Title + Artist (separate)</span>
                     </label>
                 </div>
             </div>
-        </div>
+            #}
 
-        <div class="setup-actions">
-            <button type="button" id="btn-add-player" class="secondary" data-i18n="setup.add_player">+ Add Player</button>
-            <button type="submit" data-i18n="setup.start_game">Start Game</button>
+            <div class="setting-divider"></div>
+
+            <div class="tracks-limit-row">
+                <div class="tracks-limit-label">
+                    <strong data-i18n="setup.tracks_per_player">Tracks per player</strong>
+                    <small data-i18n="setup.tracks_per_player_desc">Randomly sampled from each playlist (0 = all tracks)</small>
+                </div>
+                <div class="tracks-limit-controls">
+                    <div class="stepper">
+                        <button type="button" id="btn-tracks-dec" class="stepper-btn" aria-label="Decrease">&minus;</button>
+                        <input type="number" id="input-songs-per-player" name="songs_per_player" min="0" max="500" value="{{ default_songs_per_player }}" class="stepper-input">
+                        <button type="button" id="btn-tracks-inc" class="stepper-btn" aria-label="Increase">+</button>
+                    </div>
+                    <div class="preset-pills" role="group" aria-label="Presets">
+                        <button type="button" class="preset-pill" data-tracks="10">10</button>
+                        <button type="button" class="preset-pill active" data-tracks="15">15</button>
+                        <button type="button" class="preset-pill" data-tracks="25">25</button>
+                        <button type="button" class="preset-pill" data-tracks="0" data-i18n="setup.tracks_all">All</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <div class="setup-submit-bar">
+            <button type="submit" class="start-game-btn icon-btn">
+                <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span data-i18n="setup.start_game">Start Game</span>
+            </button>
         </div>
     </form>
 
