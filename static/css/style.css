@@ -1780,6 +1780,14 @@ body.setup-page {
     font-weight: 700;
     font-size: 0.95rem;
     background-color: transparent;
+    -moz-appearance: textfield;
+    appearance: textfield;
+}
+
+.stepper-input::-webkit-inner-spin-button,
+.stepper-input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
 }
 
 .stepper-input:focus {
