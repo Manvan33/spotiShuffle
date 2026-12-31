@@ -6,7 +6,7 @@
     <title>SongsRoulette - Setup</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
-<body class="setup-page">
+<body class="setup-page" data-room-code="{{ room_code }}">
     <div id="loading-overlay">
         <div class="spinner"></div>
         <h2 id="loading-status" data-i18n="setup.loading">Loading Playlists...</h2>
@@ -54,76 +54,155 @@
     <div id="setup-error" class="flash flash-error" hidden></div>
 
     <form id="setup-form" action="{{ url_for('setup') }}" method="POST" novalidate>
-        <!-- Card 0: Pre-Game Lobby (QR Code + Self-Registered Players) -->
-        <section class="card setup-card lobby-card">
+        <!-- Card 1: Host Spotify Setup & Add Yourself -->
+        <section id="host-spotify-card" class="card setup-card host-spotify-card">
             <div class="section-header">
                 <div class="section-title-group">
-                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-                    <h2 data-i18n="setup.lobby_title">Invite Players (Lobby)</h2>
+                    <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
+                    <h2 data-i18n="setup.host_spotify_title">Host Spotify &amp; Playback</h2>
                 </div>
-                <span class="room-pill"><span data-i18n="host.room">Room</span>: <strong id="lobby-room-code">{{ room_code }}</strong></span>
+                <span id="host-spotify-status-pill" class="count-pill" data-i18n="setup.host_not_connected">Not connected</span>
             </div>
 
-            <div class="lobby-grid">
-                <div class="lobby-qr-box">
-                    <img class="qr-image qr-image-sm" src="{{ url_for('api_qr_svg') }}" alt="QR code to join lobby {{ room_code }}">
-                    <div class="lobby-qr-meta">
-                        <p class="muted-text lobby-desc" data-i18n="setup.lobby_desc">Players scan the QR code to connect Spotify and pick a playlist, Liked Songs, or Top Tracks.</p>
-                        <button type="button" id="btn-copy-lobby" class="secondary copy-join-btn icon-btn" data-join-url="{{ join_url }}">
-                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                            <span data-i18n="host.copy_link">Copy Join Link</span>
-                        </button>
-                    </div>
+            <div id="host-spotify-disconnected">
+                <p class="muted-text lobby-desc" data-i18n="setup.host_spotify_desc">Connect your Spotify Premium account to control playback and pick your own music right from the lobby.</p>
+                <a id="btn-host-spotify-connect" href="{{ url_for('auth_host_login') }}" class="spotify-login-link" style="margin-top: 12px;">
+                    <button type="button" class="spotify-login-btn icon-btn">
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
+                        <span data-i18n="setup.host_connect_btn">Connect Spotify (Playback &amp; Playlists)</span>
+                    </button>
+                </a>
+            </div>
+
+            <div id="host-spotify-connected" hidden>
+                <div class="spotify-connected-bar">
+                    <span class="spotify-connected-label">
+                        <span class="status-dot online"></span>
+                        <span id="host-spotify-name"></span>
+                    </span>
+                    <button type="button" id="btn-host-spotify-disconnect" class="link-btn" data-i18n="lobby.disconnect">Disconnect</button>
+                </div>
+                <div id="host-device-bar" class="host-device-bar">
+                    <span class="host-device-info">
+                        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                        <span id="host-device-text" data-i18n="setup.host_device_none">No active Spotify device — open Spotify to play</span>
+                    </span>
+                    <button type="button" id="btn-refresh-host-devices" class="link-btn" data-i18n="setup.host_refresh_device">Refresh</button>
+                </div>
+            </div>
+
+            <div class="setting-divider"></div>
+
+            <div id="host-self-section">
+                <h3 class="subsection-title" data-i18n="setup.host_add_self_title">Add your music to the lobby</h3>
+
+                <div id="host-joined-bar" class="host-joined-bar" hidden>
+                    <span class="spotify-connected-label">
+                        <span class="status-dot online"></span>
+                        <span id="host-joined-summary"></span>
+                    </span>
+                    <button type="button" id="btn-host-edit-self" class="link-btn" data-i18n="lobby.edit_source">Change my selection</button>
                 </div>
 
-                <div class="lobby-joined-box">
-                    <div id="lobby-players-list" class="lobby-players-list"></div>
-                    <p id="lobby-empty-hint" class="muted-text lobby-empty" data-i18n="setup.lobby_empty">No players joined via QR yet — you can also add players manually below.</p>
+                <div id="host-self-form" class="lobby-form">
+                    <div class="lobby-field">
+                        <label for="host-name-input" data-i18n="lobby.your_name">Your name</label>
+                        <input type="text" id="host-name-input" placeholder="Your name" data-i18n-placeholder="lobby.your_name" autocomplete="nickname">
+                    </div>
+
+                    <div id="host-method-tabs" class="lobby-method-tabs" role="tablist" aria-label="Music source method">
+                        <button type="button" class="lobby-method-tab active" role="tab" aria-selected="true" data-method="spotify">
+                            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
+                            <span data-i18n="lobby.method_spotify">Spotify Account</span>
+                        </button>
+                        <button type="button" class="lobby-method-tab" role="tab" aria-selected="false" data-method="link">
+                            <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                            <span data-i18n="lobby.method_link">Playlist Link</span>
+                        </button>
+                    </div>
+
+                    <div id="host-spotify-panel" class="lobby-panel">
+                        <p id="host-spotify-need-login" class="muted-text lobby-hint" data-i18n="setup.host_need_login_hint">Connect your Spotify account above to pick Liked Songs, Top Tracks, or a playlist — or switch to Playlist Link.</p>
+                        <div id="host-spotify-sources" class="lobby-field" hidden>
+                            <label data-i18n="lobby.choose_source">Choose your music source</label>
+                            <div id="host-source-chips" class="source-chip-grid">
+                                <button type="button" class="source-chip active" data-source="liked_songs">
+                                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+                                    <span data-i18n="lobby.src_liked">Liked Songs</span>
+                                </button>
+                                <button type="button" class="source-chip" data-source="top_medium">
+                                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                                    <span data-i18n="lobby.src_top_medium">Top Tracks (6 months)</span>
+                                </button>
+                                <button type="button" class="source-chip" data-source="top_short">
+                                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                                    <span data-i18n="lobby.src_top_short">Top Tracks (4 weeks)</span>
+                                </button>
+                                <button type="button" class="source-chip" data-source="top_long">
+                                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                                    <span data-i18n="lobby.src_top_long">Top Tracks (All time)</span>
+                                </button>
+                                <button type="button" class="source-chip source-chip-wide" data-source="spotify_playlist">
+                                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                                    <span data-i18n="lobby.src_playlist">My Spotify Playlist</span>
+                                </button>
+                            </div>
+                        </div>
+                        <div id="host-playlist-picker" class="lobby-field" hidden>
+                            <select id="host-playlist-select" class="lobby-select"></select>
+                            <p id="host-spotify-gen-note" class="muted-text lobby-note" hidden data-i18n="lobby.spotify_gen_note">
+                                Note: Spotify blocks API access to some algorithmic playlists (Wrapped/Daylist). Use Liked Songs or Top Tracks instead!
+                            </p>
+                        </div>
+                    </div>
+
+                    <div id="host-link-panel" class="lobby-panel" hidden>
+                        <div id="host-url-picker" class="lobby-field">
+                            <label for="host-url-input" data-i18n="lobby.url_label">Spotify playlist link</label>
+                            <input type="url" id="host-url-input" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder">
+                            <p class="muted-text lobby-hint" data-i18n="lobby.url_hint">No Spotify login needed — paste any public playlist link.</p>
+                        </div>
+                    </div>
+
+                    <button type="button" id="btn-host-join-submit" class="secondary host-join-btn icon-btn">
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                        <span id="btn-host-join-label" data-i18n="setup.host_add_me">Add me to the lobby</span>
+                    </button>
                 </div>
             </div>
         </section>
 
-        <!-- Card 1: Manual Players & Playlists -->
-        <section class="card setup-card">
+        <!-- Card 2: Invite & Players Lobby -->
+        <section id="players-lobby-card" class="card setup-card players-unified-card">
             <div class="section-header">
                 <div class="section-title-group">
                     <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-                    <h2 data-i18n="setup.manual_title">Add Players Manually (Optional)</h2>
+                    <h2 data-i18n="setup.players_title">Players &amp; Playlists</h2>
                 </div>
-                <span id="players-count-pill" class="count-pill">{{ players|length if players else 2 }}</span>
+                <div class="section-header-meta">
+                    <span class="room-pill"><span data-i18n="host.room">Room</span>: <strong id="lobby-room-code">{{ room_code }}</strong></span>
+                    <span id="players-count-pill" class="count-pill">{{ lobby_players|length }}</span>
+                </div>
             </div>
 
-            <div id="players-container" class="players-list">
-                {% if players %}
-                    {% for name, link in players.items() %}
-                    <div class="player-row">
-                        <span class="player-row-num">{{ loop.index }}</span>
-                        <input type="text" class="input-name" name="player_name" placeholder="Player name" data-i18n-placeholder="setup.player_placeholder" value="{{ name }}">
-                        <input type="url" class="input-link" name="playlist_link" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder" value="{{ link }}">
-                        <button type="button" class="icon-remove-btn" title="Remove player" aria-label="Remove player">
-                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                        </button>
-                    </div>
-                    {% endfor %}
-                {% else %}
-                    <div class="player-row">
-                        <span class="player-row-num">1</span>
-                        <input type="text" class="input-name" name="player_name" placeholder="Player name" data-i18n-placeholder="setup.player_placeholder">
-                        <input type="url" class="input-link" name="playlist_link" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder">
-                        <button type="button" class="icon-remove-btn" title="Remove player" aria-label="Remove player">
-                            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                        </button>
-                    </div>
-                {% endif %}
+            <div class="lobby-invite-bar">
+                <img class="qr-image qr-image-sm" src="{{ url_for('api_qr_svg') }}" alt="QR code to join lobby {{ room_code }}" data-room-code="{{ room_code }}" data-join-url="{{ join_url }}" tabindex="0" role="button">
+                <div class="lobby-qr-meta">
+                    <p class="muted-text lobby-desc" data-i18n="setup.lobby_desc">Players scan the QR code to connect Spotify and pick a playlist, Liked Songs, or Top Tracks.</p>
+                    <button type="button" id="btn-copy-lobby" class="secondary copy-join-btn icon-btn" data-join-url="{{ join_url }}">
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                        <span data-i18n="host.copy_link">Copy Join Link</span>
+                    </button>
+                </div>
             </div>
 
-            <button type="button" id="btn-add-player" class="add-player-btn icon-btn">
-                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                <span data-i18n="setup.add_player">Add Player</span>
-            </button>
+            <div class="setting-divider"></div>
+
+            <div id="lobby-players-list" class="players-list" hidden></div>
+            <p id="lobby-empty-hint" class="muted-text lobby-empty" data-i18n="setup.lobby_empty">No players in the lobby yet — scan the QR code or add yourself above.</p>
         </section>
 
-        <!-- Card 2: Game Settings (Mode + Tracks per Player) -->
+        <!-- Card 3: Game Settings (Mode + Tracks per Player) -->
         <section class="card setup-card">
             <div class="section-header">
                 <div class="section-title-group">
@@ -157,29 +236,6 @@
             </div>
 
             <input type="hidden" name="song_mode" value="both_separate">
-            {# Other song_mode options kept commented for potential future use:
-            <div id="song-mode-panel" class="song-mode-panel" hidden>
-                <p class="muted-text setup-sub-hint" data-i18n="setup.song_sub_hint">What should players guess for the song?</p>
-                <div class="song-mode-grid">
-                    <label class="sub-mode-option">
-                        <input type="radio" name="song_mode" value="title_only">
-                        <span data-i18n="setup.song_title_only">Title only</span>
-                    </label>
-                    <label class="sub-mode-option">
-                        <input type="radio" name="song_mode" value="artist_only">
-                        <span data-i18n="setup.song_artist_only">Artist only</span>
-                    </label>
-                    <label class="sub-mode-option">
-                        <input type="radio" name="song_mode" value="both_combined">
-                        <span data-i18n="setup.song_both_combined">Title + Artist (same guess)</span>
-                    </label>
-                    <label class="sub-mode-option">
-                        <input type="radio" name="song_mode" value="both_separate" checked>
-                        <span data-i18n="setup.song_both_separate">Title + Artist (separate)</span>
-                    </label>
-                </div>
-            </div>
-            #}
 
             <div class="setting-divider"></div>
 

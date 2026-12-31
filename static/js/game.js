@@ -15,7 +15,7 @@
 
     let currentSongData = null;
     let revealInterval = null;
-    let isAutoRevealEnabled = false;
+    let isAutoRevealEnabled = true;
     let isCurrentlyPlaying = false;
     let pollInterval = null;
     let isTransitioning = false;
@@ -324,9 +324,9 @@
                     els.playerName.textContent = data.revealed_song.owner;
                 }
                 renderRoundResults(data.round_results || []);
-                updateRoundDeltas(data.round_points || {});
+                updateRoundDeltas(data.round_points || {}, data.round_outcomes || {});
             } else {
-                updateRoundDeltas({});
+                updateRoundDeltas({}, {});
             }
 
             if (data.error) return;
@@ -403,7 +403,9 @@
             }
             if (data.owner) els.playerName.textContent = data.owner;
             if (data.round_results) renderRoundResults(data.round_results);
-            if (data.round_points) updateRoundDeltas(data.round_points);
+            if (data.round_points || data.round_outcomes) {
+                updateRoundDeltas(data.round_points || {}, data.round_outcomes || {});
+            }
             if (data.scores) updateScoreboard(data.scores);
         } catch (err) {
             console.error("Error revealing round:", err);
@@ -508,10 +510,38 @@
         }
     }
 
-    function updateRoundDeltas(roundPoints = {}) {
+    function updateRoundDeltas(roundPoints = {}, roundOutcomes = {}) {
         const rows = els.scoreboardList.querySelectorAll(".score-row");
         for (const row of rows) {
             const player = row.dataset.player;
+            const iconsEl = row.querySelector(".lb-icons");
+            if (iconsEl) {
+                const outcome = roundOutcomes[player];
+                const items = [];
+                if (outcome && typeof outcome.song_correct === "boolean") {
+                    items.push(["music", t("play.chip_title"), outcome.song_correct]);
+                }
+                if (outcome && typeof outcome.artist_correct === "boolean") {
+                    items.push(["mic", t("play.chip_artist"), outcome.artist_correct]);
+                }
+                if (outcome && typeof outcome.owner_correct === "boolean") {
+                    items.push(["user", t("play.chip_owner"), outcome.owner_correct]);
+                }
+                iconsEl.innerHTML = "";
+                if (items.length > 0) {
+                    for (const [icoName, label, isOk] of items) {
+                        const badge = document.createElement("span");
+                        badge.className = `lb-icon ${isOk ? "ok" : "miss"}`;
+                        badge.title = label;
+                        badge.setAttribute("aria-label", `${label}: ${isOk ? "OK" : "X"}`);
+                        badge.innerHTML = icon(icoName);
+                        iconsEl.appendChild(badge);
+                    }
+                    iconsEl.hidden = false;
+                } else {
+                    iconsEl.hidden = true;
+                }
+            }
             const deltaEl = row.querySelector(".score-delta");
             if (!deltaEl) continue;
             const pts = roundPoints[player] || 0;

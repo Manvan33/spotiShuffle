@@ -375,6 +375,68 @@ class TestGameManager(unittest.TestCase):
         )
         self.assertEqual(gm.get_current_payload()["total"], 45)
 
+    def test_sample_songs_diversifies_artists(self) -> None:
+        # 25 tracks by the same artist + 15 tracks by distinct artists -> max 1 per artist when sampling 15
+        heavy_artist = [
+            Song(player="Alice", title=f"Hit {i}", artist="Daft Punk", uri=f"spotify:track:dp{i}")
+            for i in range(25)
+        ]
+        other_artists = [
+            Song(player="Alice", title=f"Other {i}", artist=f"Artist {i}", uri=f"spotify:track:ot{i}")
+            for i in range(15)
+        ]
+
+        gm = GameManager(rng=random.Random(42))
+        gm.start_new_game({"Alice": "u1"}, heavy_artist + other_artists, songs_per_player=15)
+        self.assertEqual(len(gm._songs), 15)
+        daft_punk_count = sum(1 for s in gm._songs if s.artist == "Daft Punk")
+        self.assertLessEqual(daft_punk_count, 1)
+
+        # When fewer distinct artists exist than songs_per_player, fills evenly up to limit
+        two_artists = [
+            Song(player="Bob", title=f"A{i}", artist="Artist A", uri=f"spotify:track:aa{i}")
+            for i in range(12)
+        ] + [
+            Song(player="Bob", title=f"B{i}", artist="Artist B", uri=f"spotify:track:bb{i}")
+            for i in range(8)
+        ]
+        gm.start_new_game({"Bob": "u2"}, two_artists, songs_per_player=10)
+        self.assertEqual(len(gm._songs), 10)
+        count_a = sum(1 for s in gm._songs if s.artist == "Artist A")
+        count_b = sum(1 for s in gm._songs if s.artist == "Artist B")
+        self.assertEqual(count_a, 5)
+        self.assertEqual(count_b, 5)
+
+    def test_distractors_use_full_unsampled_playlist_pool(self) -> None:
+        # 20 distinct songs/artists in playlist, but only 1 song sampled to play
+        playlist = [
+            Song(
+                player="Alice",
+                title=f"Track {i}",
+                artist=f"Band {i}",
+                uri=f"spotify:track:pool{i}",
+            )
+            for i in range(20)
+        ]
+        gm = GameManager(rng=random.Random(5))
+        gm.start_new_game(
+            {"Alice": "u1"},
+            playlist,
+            guess_owner=False,
+            guess_song=True,
+            song_mode="both_separate",
+            songs_per_player=1,
+        )
+        # Only 1 track will be played, yet 4 distinct title & artist choices are offered from the full pool
+        self.assertEqual(len(gm._songs), 1)
+        joined, _ = gm.join_player(gm.room_code, "Alice")
+        state, err = gm.get_player_state(gm.room_code, joined["token"])
+        self.assertIsNone(err)
+        self.assertEqual(len(state["song_options"]), 4)
+        self.assertEqual(len(state["artist_options"]), 4)
+        self.assertIn(gm.get_current_song().title, state["song_options"])
+        self.assertIn(gm.get_current_song().artist, state["artist_options"])
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

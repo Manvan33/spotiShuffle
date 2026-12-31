@@ -702,6 +702,48 @@ def create_app(
         session["spotify_oauth_id"] = oauth_id
         return redirect(next_url)
 
+    @app.route("/api/host/spotify")
+    def api_host_spotify():
+        if not sp.has_cached_token():
+            return jsonify({"connected": False, "devices": [], "active_device": None})
+        try:
+            return jsonify(sp.fetch_host_status())
+        except SpotifyOauthError as exc:
+            logger.warning("Host Spotify OAuth error during status check: %s", exc)
+            if "invalid_grant" in str(exc):
+                _clear_host_cache()
+                return jsonify(
+                    {
+                        "connected": False,
+                        "devices": [],
+                        "active_device": None,
+                        "error": "Spotify session expired. Please reconnect.",
+                    }
+                )
+            return jsonify(
+                {
+                    "connected": False,
+                    "devices": [],
+                    "active_device": None,
+                    "error": "Could not reach Spotify. Please try again.",
+                }
+            )
+        except Exception as exc:
+            logger.warning("Failed to fetch host Spotify status: %s", exc)
+            return jsonify(
+                {
+                    "connected": False,
+                    "devices": [],
+                    "active_device": None,
+                    "error": "Could not reach Spotify. Please try again.",
+                }
+            )
+
+    @app.route("/api/host/spotify/logout", methods=["POST"])
+    def api_host_spotify_logout():
+        _clear_host_cache()
+        return jsonify({"connected": False})
+
     @app.route("/api/spotify/me")
     def api_spotify_me():
         oauth_id = session.get("spotify_oauth_id")
@@ -761,11 +803,18 @@ def create_app(
         if source_type not in PLAYER_SOURCE_TYPES:
             return jsonify({"error": "Invalid music source type."}), 400
 
+        use_host_spotify = bool(data.get("use_host_spotify", False))
         oauth_id = session.get("spotify_oauth_id")
         token_info, display_name = _get_fresh_player_token(oauth_id)
 
         if source_type in {"liked_songs", "top_short", "top_medium", "top_long", "spotify_playlist"}:
-            if not token_info:
+            if use_host_spotify:
+                if not sp.has_cached_token():
+                    return jsonify({"error": "Connect your Spotify account to use this source."}), 401
+                token_info = None
+                raw_user = re.sub(r"[<>]", "", str(data.get("spotify_user") or "Host")).strip()[:64]
+                display_name = raw_user or "Host"
+            elif not token_info:
                 return jsonify({"error": "Connect your Spotify account to use this source."}), 401
             if source_type == "spotify_playlist" and not source_value:
                 return jsonify({"error": "Select a Spotify playlist."}), 400

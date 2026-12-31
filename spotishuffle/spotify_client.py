@@ -83,14 +83,25 @@ class SpotifyService:
         return self._client
 
     def has_cached_token(self) -> bool:
-        """Return True if an injected client or local OAuth cache already exists."""
+        """Return True if an injected client or valid scoped OAuth cache already exists."""
         if self._injected_client:
             return True
-        return self._config.cache_path.exists() and self._config.cache_path.stat().st_size > 0
+        if not self._config.cache_path.exists() or self._config.cache_path.stat().st_size == 0:
+            return False
+        token_info = CacheFileHandler(cache_path=str(self._config.cache_path)).get_cached_token()
+        if not isinstance(token_info, dict) or not token_info.get("access_token"):
+            return False
+        if "scope" in token_info:
+            required = set(self._config.spotify_scope.split())
+            granted = set(str(token_info.get("scope") or "").split())
+            return required.issubset(granted)
+        return True
 
     def clear_cached_token(self) -> None:
-        """Remove the cached host Spotify OAuth token file if present."""
+        """Remove the cached host Spotify OAuth token file and reset non-injected client."""
         self._config.cache_path.unlink(missing_ok=True)
+        if not self._injected_client:
+            self._client = None
 
     def get_authorize_url(self, state: str | None = None) -> str | None:
         """Return the Spotify OAuth authorization URL if available."""
@@ -129,9 +140,9 @@ class SpotifyService:
         """Create a Spotipy client authenticated with a player's OAuth token."""
         return spotipy.Spotify(auth=str(token_info["access_token"]))
 
-    def fetch_user_profile_and_playlists(self, token_info: dict[str, Any]) -> dict[str, Any]:
-        """Fetch a connected player's Spotify display name and playlists."""
-        user_client = self.client_from_token(token_info)
+    @staticmethod
+    def _extract_profile_and_playlists(user_client: spotipy.Spotify) -> dict[str, Any]:
+        """Extract a user's Spotify display name and playlists from an authenticated client."""
         profile = user_client.current_user() or {}
         display_name = profile.get("display_name") or profile.get("id") or "Spotify User"
 
@@ -160,6 +171,48 @@ class SpotifyService:
             "id": str(profile.get("id") or ""),
             "display_name": str(display_name),
             "playlists": playlists,
+        }
+
+    def fetch_user_profile_and_playlists(self, token_info: dict[str, Any]) -> dict[str, Any]:
+        """Fetch a connected player's Spotify display name and playlists."""
+        user_client = self.client_from_token(token_info)
+        return self._extract_profile_and_playlists(user_client)
+
+    def fetch_host_profile_and_playlists(self) -> dict[str, Any]:
+        """Fetch the host's Spotify display name and playlists."""
+        return self._extract_profile_and_playlists(self.client)
+
+    def fetch_host_status(self) -> dict[str, Any]:
+        """Fetch host Spotify connection status, playlists, and available playback devices."""
+        if not self.has_cached_token():
+            return {"connected": False, "devices": [], "active_device": None}
+
+        profile_data = self.fetch_host_profile_and_playlists()
+        devices: list[dict[str, Any]] = []
+        active_device: dict[str, Any] | None = None
+        try:
+            raw_devices = (self.client.devices() or {}).get("devices") or []
+            for dev in raw_devices:
+                if not isinstance(dev, dict):
+                    continue
+                normalized = {
+                    "id": str(dev.get("id") or ""),
+                    "name": str(dev.get("name") or "Spotify Device"),
+                    "type": str(dev.get("type") or ""),
+                    "is_active": bool(dev.get("is_active")),
+                }
+                devices.append(normalized)
+                if normalized["is_active"] and active_device is None:
+                    active_device = normalized
+        except Exception:
+            devices = []
+            active_device = None
+
+        return {
+            "connected": True,
+            **profile_data,
+            "devices": devices,
+            "active_device": active_device,
         }
 
     def fetch_user_source_songs(

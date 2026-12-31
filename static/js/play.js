@@ -22,6 +22,22 @@
     let lastRoundIndex = null;
     let lastState = null;
     let choicesExpandedAfterReveal = false;
+    let lastAmbientArt = null;
+    let lastAlbumArtSrc = null;
+    let lastSongChoicesKey = null;
+    let lastArtistChoicesKey = null;
+    let lastOwnerChoicesKey = null;
+    let lastLeaderboardKey = null;
+    let lastSummaryKey = null;
+
+    function resetRenderCaches() {
+        lastAlbumArtSrc = null;
+        lastSongChoicesKey = null;
+        lastArtistChoicesKey = null;
+        lastOwnerChoicesKey = null;
+        lastLeaderboardKey = null;
+        lastSummaryKey = null;
+    }
 
     const els = {
         ambientBackdrop: document.getElementById("ambient-backdrop"),
@@ -40,6 +56,10 @@
         btnSpotifyDisconnect: document.getElementById("btn-spotify-disconnect"),
         lobbyForm: document.getElementById("lobby-register-form"),
         lobbyNameInput: document.getElementById("lobby-name-input"),
+        lobbyMethodTabs: document.getElementById("lobby-method-tabs"),
+        lobbySpotifyPanel: document.getElementById("lobby-spotify-panel"),
+        lobbyLinkPanel: document.getElementById("lobby-link-panel"),
+        lobbySpotifySources: document.getElementById("lobby-spotify-sources"),
         lobbySourceChips: document.getElementById("lobby-source-chips"),
         lobbyPlaylistPicker: document.getElementById("lobby-playlist-picker"),
         lobbyPlaylistSelect: document.getElementById("lobby-playlist-select"),
@@ -105,8 +125,11 @@
 
     function setAmbientArt(imageUrl) {
         if (!els.ambientBackdrop) return;
-        if (imageUrl) {
-            els.ambientBackdrop.style.backgroundImage = `url("${imageUrl}")`;
+        const next = imageUrl || null;
+        if (next === lastAmbientArt) return;
+        lastAmbientArt = next;
+        if (next) {
+            els.ambientBackdrop.style.backgroundImage = `url("${next}")`;
             els.ambientBackdrop.classList.add("active");
         } else {
             els.ambientBackdrop.classList.remove("active");
@@ -138,6 +161,15 @@
         }
     }
 
+    function syncRoomUrl(code) {
+        if (isHostMode) return;
+        const clean = (code || "").trim().toUpperCase();
+        const targetPath = clean ? `/join/${encodeURIComponent(clean)}` : "/join";
+        if (window.location.pathname !== targetPath) {
+            window.history.replaceState({}, "", targetPath);
+        }
+    }
+
     function stopPolling() {
         if (pollTimer) {
             clearInterval(pollTimer);
@@ -146,8 +178,11 @@
     }
 
     let spotifyConnected = false;
+    let spotifyDisplayName = "";
     let spotifyPlaylists = [];
-    let selectedLobbySource = "playlist_url";
+    let selectedLobbyMethod = "spotify";
+    let lastSpotifySource = "liked_songs";
+    let selectedLobbySource = "liked_songs";
 
     function showScreen(screen) {
         els.joinScreen.hidden = screen !== "join";
@@ -162,16 +197,39 @@
         }
     }
 
+    function selectLobbyMethod(method) {
+        selectedLobbyMethod = method === "link" ? "link" : "spotify";
+        els.lobbyMethodTabs?.querySelectorAll(".lobby-method-tab").forEach((tab) => {
+            const active = tab.dataset.method === selectedLobbyMethod;
+            tab.classList.toggle("active", active);
+            tab.setAttribute("aria-selected", String(active));
+        });
+        if (els.lobbySpotifyPanel) els.lobbySpotifyPanel.hidden = selectedLobbyMethod !== "spotify";
+        if (els.lobbyLinkPanel) els.lobbyLinkPanel.hidden = selectedLobbyMethod !== "link";
+
+        if (selectedLobbyMethod === "link") {
+            selectLobbySource("playlist_url");
+            if (els.btnLobbySubmit) els.btnLobbySubmit.hidden = false;
+        } else if (spotifyConnected) {
+            selectLobbySource(lastSpotifySource || "liked_songs");
+            if (els.btnLobbySubmit) els.btnLobbySubmit.hidden = false;
+        } else {
+            if (els.btnLobbySubmit) els.btnLobbySubmit.hidden = true;
+        }
+    }
+
     function selectLobbySource(sourceType) {
         selectedLobbySource = sourceType;
+        if (sourceType !== "playlist_url") {
+            lastSpotifySource = sourceType;
+        }
         els.lobbySourceChips?.querySelectorAll(".source-chip").forEach((chip) => {
             chip.classList.toggle("active", chip.dataset.source === sourceType);
         });
         if (els.lobbyPlaylistPicker) {
-            els.lobbyPlaylistPicker.hidden = sourceType !== "spotify_playlist";
-        }
-        if (els.lobbyUrlPicker) {
-            els.lobbyUrlPicker.hidden = sourceType !== "playlist_url";
+            els.lobbyPlaylistPicker.hidden = !(
+                spotifyConnected && sourceType === "spotify_playlist"
+            );
         }
         updateSpotifyGenNote();
     }
@@ -188,6 +246,7 @@
 
     function syncLobbySpotifyUI(profile = null) {
         spotifyConnected = Boolean(profile && profile.connected);
+        spotifyDisplayName = spotifyConnected ? String(profile.display_name || "Spotify") : "";
         spotifyPlaylists = (profile && Array.isArray(profile.playlists)) ? profile.playlists : [];
 
         if (els.btnSpotifyConnect && activeRoom) {
@@ -195,19 +254,15 @@
         }
         if (els.spotifyConnectBox) els.spotifyConnectBox.hidden = spotifyConnected;
         if (els.spotifyConnectedBar) els.spotifyConnectedBar.hidden = !spotifyConnected;
+        if (els.lobbySpotifySources) els.lobbySpotifySources.hidden = !spotifyConnected;
         if (els.spotifyConnectedName && spotifyConnected) {
             els.spotifyConnectedName.textContent = t("lobby.connected_as", {
-                name: profile.display_name || "Spotify",
+                name: spotifyDisplayName,
             });
         }
         if (spotifyConnected && els.lobbyNameInput && !els.lobbyNameInput.value.trim() && profile.display_name) {
             els.lobbyNameInput.value = profile.display_name;
         }
-
-        els.lobbySourceChips?.querySelectorAll(".source-chip[data-requires-spotify]").forEach((chip) => {
-            chip.disabled = !spotifyConnected;
-            chip.classList.toggle("locked-source", !spotifyConnected);
-        });
 
         if (els.lobbyPlaylistSelect) {
             els.lobbyPlaylistSelect.innerHTML = "";
@@ -226,11 +281,7 @@
             }
         }
 
-        if (spotifyConnected && selectedLobbySource === "playlist_url") {
-            selectLobbySource("liked_songs");
-        } else if (!spotifyConnected) {
-            selectLobbySource("playlist_url");
-        }
+        selectLobbyMethod(spotifyConnected ? "spotify" : selectedLobbyMethod);
     }
 
     async function loadSpotifyProfileForLobby() {
@@ -279,6 +330,7 @@
         playerName = null;
         lastRoundIndex = null;
         lastState = null;
+        resetRenderCaches();
         els.playerBadge.hidden = true;
         els.seatPicker.hidden = true;
         showScreen("join");
@@ -287,7 +339,9 @@
             els.roomInput.value = initialRoom;
             fetchRoomInfo(initialRoom);
         } else {
+            activeRoom = "";
             els.roomInput.value = "";
+            syncRoomUrl("");
         }
     }
 
@@ -317,6 +371,30 @@
 
             const right = document.createElement("span");
             right.className = "score-right";
+
+            const iconEntries = [];
+            if (typeof entry.song_correct === "boolean") {
+                iconEntries.push(["music", t("play.chip_title"), entry.song_correct]);
+            }
+            if (typeof entry.artist_correct === "boolean") {
+                iconEntries.push(["mic", t("play.chip_artist"), entry.artist_correct]);
+            }
+            if (typeof entry.owner_correct === "boolean") {
+                iconEntries.push(["user", t("play.chip_owner"), entry.owner_correct]);
+            }
+            if (iconEntries.length > 0) {
+                const iconsWrap = document.createElement("span");
+                iconsWrap.className = "lb-icons";
+                for (const [icoName, label, isOk] of iconEntries) {
+                    const badge = document.createElement("span");
+                    badge.className = `lb-icon ${isOk ? "ok" : "miss"}`;
+                    badge.title = label;
+                    badge.setAttribute("aria-label", `${label}: ${isOk ? "OK" : "X"}`);
+                    badge.innerHTML = icon(icoName);
+                    iconsWrap.appendChild(badge);
+                }
+                right.appendChild(iconsWrap);
+            }
 
             if (entry.round_points > 0) {
                 const delta = document.createElement("span");
@@ -408,6 +486,7 @@
 
             activeRoom = data.room_code;
             els.roomInput.value = activeRoom;
+            syncRoomUrl(activeRoom);
             if (data.game_started === false && !isHostMode) {
                 showScreen("lobby");
                 await loadSpotifyProfileForLobby();
@@ -461,6 +540,7 @@
             playerName = data.player;
             playerToken = data.token;
             saveSession(activeRoom, playerName, playerToken);
+            syncRoomUrl(activeRoom);
 
             els.playerBadgeText.textContent = `${playerName} · ${activeRoom}`;
             els.playerBadge.hidden = false;
@@ -521,6 +601,7 @@
         if (isNewRound) {
             lastRoundIndex = state.index;
             choicesExpandedAfterReveal = false;
+            resetRenderCaches();
             els.lyricsModal.hidden = true;
             els.pLyricsBox.textContent = "";
             els.pLyricsBox.dataset.loadedIndex = "";
@@ -544,7 +625,11 @@
         els.pTrackHeader.classList.toggle("compact", showCompactHeader);
         els.pAlbumArt.hidden = hideSong;
         if (!hideSong) {
-            els.pAlbumArt.src = state.image || PLACEHOLDER_ART;
+            const artSrc = state.image || PLACEHOLDER_ART;
+            if (artSrc !== lastAlbumArtSrc) {
+                lastAlbumArtSrc = artSrc;
+                els.pAlbumArt.src = artSrc;
+            }
         }
         setAmbientArt(state.revealed && state.image ? state.image : null);
 
@@ -570,19 +655,29 @@
             const songLocked = hasSongVote || state.revealed;
             const correctOption = state.expected_song_option || state.title;
             const options = state.song_options || [];
-            els.pSongChoices.innerHTML = "";
-            applyGridLayout(els.pSongChoices, options.length);
+            const songKey = JSON.stringify([
+                state.index,
+                state.revealed,
+                state.my_song_vote,
+                correctOption,
+                options,
+            ]);
+            if (songKey !== lastSongChoicesKey) {
+                lastSongChoicesKey = songKey;
+                els.pSongChoices.innerHTML = "";
+                applyGridLayout(els.pSongChoices, options.length);
 
-            for (const titleOption of options) {
-                els.pSongChoices.appendChild(
-                    createChoiceButton(titleOption, {
-                        locked: songLocked,
-                        selected: state.my_song_vote === titleOption,
-                        correct: state.revealed && titleOption === correctOption,
-                        wrong: state.revealed && state.my_song_vote === titleOption && titleOption !== correctOption,
-                        onClick: () => submitVote(titleOption, "song"),
-                    })
-                );
+                for (const titleOption of options) {
+                    els.pSongChoices.appendChild(
+                        createChoiceButton(titleOption, {
+                            locked: songLocked,
+                            selected: state.my_song_vote === titleOption,
+                            correct: state.revealed && titleOption === correctOption,
+                            wrong: state.revealed && state.my_song_vote === titleOption && titleOption !== correctOption,
+                            onClick: () => submitVote(titleOption, "song"),
+                        })
+                    );
+                }
             }
         }
 
@@ -593,19 +688,29 @@
         if (showArtistChoice) {
             const artistLocked = hasArtistVote || state.revealed;
             const options = state.artist_options || [];
-            els.pArtistChoices.innerHTML = "";
-            applyGridLayout(els.pArtistChoices, options.length);
+            const artistKey = JSON.stringify([
+                state.index,
+                state.revealed,
+                state.my_artist_vote,
+                state.artist,
+                options,
+            ]);
+            if (artistKey !== lastArtistChoicesKey) {
+                lastArtistChoicesKey = artistKey;
+                els.pArtistChoices.innerHTML = "";
+                applyGridLayout(els.pArtistChoices, options.length);
 
-            for (const artistOption of options) {
-                els.pArtistChoices.appendChild(
-                    createChoiceButton(artistOption, {
-                        locked: artistLocked,
-                        selected: state.my_artist_vote === artistOption,
-                        correct: state.revealed && artistOption === state.artist,
-                        wrong: state.revealed && state.my_artist_vote === artistOption && artistOption !== state.artist,
-                        onClick: () => submitVote(artistOption, "artist"),
-                    })
-                );
+                for (const artistOption of options) {
+                    els.pArtistChoices.appendChild(
+                        createChoiceButton(artistOption, {
+                            locked: artistLocked,
+                            selected: state.my_artist_vote === artistOption,
+                            correct: state.revealed && artistOption === state.artist,
+                            wrong: state.revealed && state.my_artist_vote === artistOption && artistOption !== state.artist,
+                            onClick: () => submitVote(artistOption, "artist"),
+                        })
+                    );
+                }
             }
         }
 
@@ -616,19 +721,29 @@
             const ownerLocked = hasOwnerVote || state.revealed;
             const candidates = state.players || [];
             const validOwners = Array.isArray(state.owners) ? state.owners : [state.owner];
-            els.pChoices.innerHTML = "";
-            applyGridLayout(els.pChoices, candidates.length);
+            const ownerKey = JSON.stringify([
+                state.index,
+                state.revealed,
+                state.my_owner_vote,
+                validOwners,
+                candidates,
+            ]);
+            if (ownerKey !== lastOwnerChoicesKey) {
+                lastOwnerChoicesKey = ownerKey;
+                els.pChoices.innerHTML = "";
+                applyGridLayout(els.pChoices, candidates.length);
 
-            for (const candidate of candidates) {
-                els.pChoices.appendChild(
-                    createChoiceButton(candidate, {
-                        locked: ownerLocked,
-                        selected: state.my_owner_vote === candidate,
-                        correct: state.revealed && validOwners.includes(candidate),
-                        wrong: state.revealed && state.my_owner_vote === candidate && !validOwners.includes(candidate),
-                        onClick: () => submitVote(candidate, "owner"),
-                    })
-                );
+                for (const candidate of candidates) {
+                    els.pChoices.appendChild(
+                        createChoiceButton(candidate, {
+                            locked: ownerLocked,
+                            selected: state.my_owner_vote === candidate,
+                            correct: state.revealed && validOwners.includes(candidate),
+                            wrong: state.revealed && state.my_owner_vote === candidate && !validOwners.includes(candidate),
+                            onClick: () => submitVote(candidate, "owner"),
+                        })
+                    );
+                }
             }
         }
 
@@ -680,14 +795,34 @@
                 els.pRevealHeadline.textContent = t("play.no_points");
             }
 
-            renderSummaryChips(state, showSongChoice, showArtistChoice);
+            const summaryKey = JSON.stringify([
+                state.index,
+                showSongChoice,
+                showArtistChoice,
+                state.guess_owner,
+                state.song_mode,
+                state.my_song_correct,
+                state.my_song_points,
+                state.my_artist_correct,
+                state.my_artist_points,
+                state.my_owner_correct,
+                state.my_owner_points,
+            ]);
+            if (summaryKey !== lastSummaryKey) {
+                lastSummaryKey = summaryKey;
+                renderSummaryChips(state, showSongChoice, showArtistChoice);
+            }
             els.btnToggleChoices.hidden = false;
             els.btnToggleChoicesLabel.textContent = choicesExpandedAfterReveal
                 ? t("play.hide_choices")
                 : t("play.show_choices");
 
             els.pLeaderboardBox.hidden = false;
-            renderLeaderboard(els.pLeaderboard, state.leaderboard || []);
+            const lbKey = JSON.stringify(state.leaderboard || []);
+            if (lbKey !== lastLeaderboardKey) {
+                lastLeaderboardKey = lbKey;
+                renderLeaderboard(els.pLeaderboard, state.leaderboard || []);
+            }
         } else {
             els.pRevealBanner.hidden = true;
             els.btnToggleChoices.hidden = true;
@@ -808,6 +943,13 @@
 
     els.btnRejoinNew.addEventListener("click", leaveToJoinScreen);
 
+    els.lobbyMethodTabs?.addEventListener("click", (event) => {
+        const tab = event.target.closest(".lobby-method-tab");
+        if (!tab) return;
+        clearError();
+        selectLobbyMethod(tab.dataset.method);
+    });
+
     els.lobbySourceChips?.addEventListener("click", (event) => {
         const chip = event.target.closest(".source-chip");
         if (!chip || chip.disabled) return;
@@ -835,6 +977,10 @@
         const name = els.lobbyNameInput?.value.trim() || "";
         if (!name) {
             showError(t("lobby.err_name"));
+            return;
+        }
+        if (selectedLobbyMethod === "spotify" && !spotifyConnected) {
+            showError(t("lobby.err_source"));
             return;
         }
 
@@ -886,6 +1032,7 @@
             playerName = data.player;
             playerToken = data.token;
             saveSession(activeRoom, playerName, playerToken);
+            syncRoomUrl(activeRoom);
             els.playerBadgeText.textContent = `${playerName} · ${activeRoom}`;
             els.playerBadge.hidden = false;
             startPolling();
@@ -896,6 +1043,12 @@
     });
 
     onChange(() => {
+        if (spotifyConnected && els.spotifyConnectedName) {
+            els.spotifyConnectedName.textContent = t("lobby.connected_as", {
+                name: spotifyDisplayName,
+            });
+        }
+        resetRenderCaches();
         if (lastState) renderPlayState(lastState);
     });
 
@@ -919,6 +1072,7 @@
 
             if (res && res.ok) {
                 const state = await res.json();
+                syncRoomUrl(activeRoom);
                 els.playerBadgeText.textContent = `${playerName} · ${activeRoom}`;
                 els.playerBadge.hidden = false;
                 renderPlayState(state);

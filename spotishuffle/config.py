@@ -17,7 +17,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 class Config:
     """Application configuration loaded from environment variables."""
 
-    spotify_scope: str = "user-modify-playback-state user-read-playback-state"
+    spotify_scope: str = (
+        "user-modify-playback-state user-read-playback-state "
+        "playlist-read-private playlist-read-collaborative user-library-read user-top-read"
+    )
     player_spotify_scope: str = (
         "playlist-read-private playlist-read-collaborative user-library-read user-top-read"
     )

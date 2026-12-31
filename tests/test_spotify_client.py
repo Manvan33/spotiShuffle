@@ -136,6 +136,20 @@ class TestSpotifyService(unittest.TestCase):
             cache_file.write_text('{"access_token": "abc"}', encoding="utf-8")
             self.assertTrue(web_service.has_cached_token())
 
+            # Token missing required host playlist/library scopes is rejected
+            cache_file.write_text(
+                '{"access_token": "abc", "scope": "user-modify-playback-state user-read-playback-state"}',
+                encoding="utf-8",
+            )
+            self.assertFalse(web_service.has_cached_token())
+
+            # Token containing full host scope passes
+            cache_file.write_text(
+                f'{{"access_token": "abc", "scope": "{web_cfg.spotify_scope}"}}',
+                encoding="utf-8",
+            )
+            self.assertTrue(web_service.has_cached_token())
+
             web_service.clear_cached_token()
             self.assertFalse(web_service.has_cached_token())
 
@@ -145,6 +159,37 @@ class TestSpotifyService(unittest.TestCase):
             )
             local_service = SpotifyService(config=local_cfg)
             self.assertFalse(local_service.uses_web_oauth())
+
+    def test_fetch_host_status_returns_profile_playlists_and_active_device(self) -> None:
+        mock_client = MagicMock()
+        mock_client.current_user.return_value = {"id": "host1", "display_name": "Nestor"}
+        mock_client.current_user_playlists.return_value = {
+            "items": [
+                {
+                    "id": "pl_host",
+                    "name": "Soirée",
+                    "tracks": {"total": 25},
+                    "owner": {"id": "host1", "display_name": "Nestor"},
+                }
+            ],
+            "next": None,
+        }
+        mock_client.devices.return_value = {
+            "devices": [
+                {"id": "d1", "name": "iPhone", "type": "Smartphone", "is_active": False},
+                {"id": "d2", "name": "Salon", "type": "Speaker", "is_active": True},
+            ]
+        }
+
+        service = SpotifyService(client=mock_client)
+        status = service.fetch_host_status()
+
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["display_name"], "Nestor")
+        self.assertEqual(len(status["playlists"]), 1)
+        self.assertEqual(status["playlists"][0]["name"], "Soirée")
+        self.assertEqual(len(status["devices"]), 2)
+        self.assertEqual(status["active_device"]["name"], "Salon")
 
 
 if __name__ == "__main__":

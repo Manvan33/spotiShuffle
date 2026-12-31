@@ -35,12 +35,51 @@ def format_owners_label(owners: tuple[str, ...]) -> str:
     return f"{', '.join(owners[:-1])} & {owners[-1]}"
 
 
+def _primary_artist_key(artist: str) -> str:
+    """Return a normalized key for a track's primary artist to diversify sampling."""
+    primary = (artist or "").split(",")[0].strip()
+    return normalize_song_text(primary) or primary.lower()
+
+
+def _sample_diverse_songs(
+    player_songs: list[Song],
+    limit: int,
+    rng: random.Random,
+) -> list[Song]:
+    """Select up to `limit` tracks while minimizing repeated artists via randomized round-robin."""
+    if len(player_songs) <= limit:
+        return list(player_songs)
+
+    by_artist: dict[str, list[Song]] = {}
+    for song in player_songs:
+        key = _primary_artist_key(song.artist)
+        by_artist.setdefault(key, []).append(song)
+
+    for bucket in by_artist.values():
+        rng.shuffle(bucket)
+
+    picked: list[Song] = []
+    artists = list(by_artist.keys())
+    while len(picked) < limit and artists:
+        rng.shuffle(artists)
+        next_artists: list[str] = []
+        for artist_key in artists:
+            if len(picked) >= limit:
+                break
+            bucket = by_artist[artist_key]
+            picked.append(bucket.pop())
+            if bucket:
+                next_artists.append(artist_key)
+        artists = next_artists
+    return picked
+
+
 def sample_songs_per_player(
     songs: list[Song],
     max_per_player: int | None,
     rng: random.Random,
 ) -> list[Song]:
-    """Randomly cap each player's contribution to at most max_per_player tracks."""
+    """Randomly cap each player's contribution to at most max_per_player artist-diverse tracks."""
     if max_per_player is None or max_per_player <= 0:
         return list(songs)
 
@@ -56,10 +95,7 @@ def sample_songs_per_player(
 
     sampled: list[Song] = []
     for player_songs in by_player.values():
-        if len(player_songs) > max_per_player:
-            sampled.extend(rng.sample(player_songs, max_per_player))
-        else:
-            sampled.extend(player_songs)
+        sampled.extend(_sample_diverse_songs(player_songs, max_per_player, rng))
     return sampled
 
 
@@ -162,6 +198,7 @@ class GameManager:
         self._scoring_window_seconds = max(1.0, float(scoring_window_seconds))
 
         self._songs: list[Song] = []
+        self._distractor_pool: list[Song] = []
         self._current_index: int = 0
         self._players: dict[str, str] = {}
         self._scores: dict[str, int] = {}
@@ -172,7 +209,7 @@ class GameManager:
         self._guess_song: bool = False
         self._song_mode: str = "both_separate"
         self._songs_per_player: int | None = DEFAULT_SONGS_PER_PLAYER
-        self._auto_reveal_enabled: bool = False
+        self._auto_reveal_enabled: bool = True
         self._reveal_deadline: float | None = None
 
         # Multiplayer room & pre-game lobby state
@@ -200,27 +237,30 @@ class GameManager:
         return self._guess_song and self._song_mode in {"artist_only", "both_separate"}
 
     def _build_song_options_locked(self) -> list[str]:
-        """Build up to 4 shuffled distinct song/combined options including the current track."""
+        """Build up to 4 shuffled distinct song/combined options using the full playlist pool."""
         if not self._has_song_choice_locked() or not self._songs or not (0 <= self._current_index < len(self._songs)):
             return []
         current = self._songs[self._current_index]
+        pool = self._distractor_pool or self._songs
         if self._song_mode == "both_combined":
             correct = format_song_combined(current)
-            distractors = list({format_song_combined(s) for s in self._songs if format_song_combined(s) != correct})
+            distractors = list({format_song_combined(s) for s in pool if format_song_combined(s) != correct})
         else:
             correct = current.title
-            distractors = list({s.title for s in self._songs if s.title != correct})
+            distractors = list({s.title for s in pool if s.title != correct})
         sample_size = min(3, len(distractors))
         options = [correct] + self._rng.sample(distractors, sample_size)
         self._rng.shuffle(options)
         return options
 
     def _build_artist_options_locked(self) -> list[str]:
-        """Build up to 4 shuffled distinct artist options including the current track."""
+        """Build up to 4 shuffled distinct artist options using the full playlist pool."""
         if not self._has_artist_choice_locked() or not self._songs or not (0 <= self._current_index < len(self._songs)):
             return []
-        correct = self._songs[self._current_index].artist
-        distractors = list({s.artist for s in self._songs if s.artist != correct})
+        current = self._songs[self._current_index]
+        pool = self._distractor_pool or self._songs
+        correct = current.artist
+        distractors = list({s.artist for s in pool if s.artist != correct})
         sample_size = min(3, len(distractors))
         options = [correct] + self._rng.sample(distractors, sample_size)
         self._rng.shuffle(options)
@@ -274,6 +314,7 @@ class GameManager:
         if song_mode not in SONG_MODES:
             song_mode = "both_separate"
 
+        full_pool = deduplicate_songs(songs)
         sampled = sample_songs_per_player(songs, songs_per_player, self._rng)
         shuffled = deduplicate_songs(sampled)
         self._rng.shuffle(shuffled)
@@ -281,6 +322,7 @@ class GameManager:
             self._players = dict(players)
             self._scores = {name: 0 for name in players}
             self._songs = shuffled
+            self._distractor_pool = full_pool
             self._current_index = 0
             self._last_queued_index = -1
             self._guess_owner = bool(guess_owner)
@@ -387,7 +429,7 @@ class GameManager:
                     "name": entry["name"],
                     "source_type": entry["source_type"],
                     "source_label": entry["source_label"],
-                    "spotify_connected": bool(entry.get("token_info")),
+                    "spotify_connected": bool(entry.get("token_info")) or bool(entry.get("spotify_user")),
                     "spotify_user": entry.get("spotify_user"),
                 }
                 for entry in self._lobby_players.values()
@@ -766,8 +808,28 @@ class GameManager:
                 "revealed": True,
                 "round_results": self._format_round_results_locked(),
                 "round_points": self._round_points_by_player_locked(),
+                "round_outcomes": self._round_outcomes_by_player_locked(),
                 "scores": dict(self._scores),
             }
+
+    def _round_outcomes_by_player_locked(self) -> dict[str, dict[str, bool]]:
+        """Return per-player correctness flags for active challenges in the current round."""
+        has_song = self._has_song_choice_locked()
+        has_artist = self._has_artist_choice_locked()
+        outcomes: dict[str, dict[str, bool]] = {}
+        for name in self._scores:
+            entry: dict[str, bool] = {}
+            if has_song:
+                sv = self._song_votes.get(name)
+                entry["song_correct"] = bool(sv and sv["correct"])
+            if has_artist:
+                av = self._artist_votes.get(name)
+                entry["artist_correct"] = bool(av and av["correct"])
+            if self._guess_owner:
+                ov = self._owner_votes.get(name)
+                entry["owner_correct"] = bool(ov and ov["correct"])
+            outcomes[name] = entry
+        return outcomes
 
     def _round_points_by_player_locked(self) -> dict[str, int]:
         points: dict[str, int] = {}
@@ -904,6 +966,9 @@ class GameManager:
                 "round_points": (
                     self._round_points_by_player_locked() if self._round_revealed else {}
                 ),
+                "round_outcomes": (
+                    self._round_outcomes_by_player_locked() if self._round_revealed else {}
+                ),
             }
             if self._round_revealed and song is not None:
                 state["revealed_song"] = {
@@ -941,11 +1006,17 @@ class GameManager:
                 self._scores.items(), key=lambda kv: kv[1], reverse=True
             )
             round_pts = self._round_points_by_player_locked() if self._round_revealed else {}
+            round_outcomes = (
+                self._round_outcomes_by_player_locked()
+                if (self._round_revealed and self._songs and self._current_index < len(self._songs))
+                else {}
+            )
             leaderboard = [
                 {
                     "player": name,
                     "score": pts,
                     "round_points": round_pts.get(name, 0),
+                    **round_outcomes.get(name, {}),
                 }
                 for name, pts in sorted_scores
             ]

@@ -44,6 +44,18 @@ class TestWebApp(unittest.TestCase):
         self.assertIn(b"SongsRoulette", res.data)
         self.assertIn(b"How to Play SongsRoulette", res.data)
         self.assertIn(b'name="songs_per_player"', res.data)
+        self.assertIn(b'id="host-spotify-card"', res.data)
+        self.assertIn(b'id="host-self-form"', res.data)
+        self.assertIn(b'id="host-method-tabs"', res.data)
+        self.assertIn(b'id="lobby-players-list"', res.data)
+        self.assertNotIn(b'id="players-container"', res.data)
+
+        join_res = self.client.get("/join/ABCD")
+        self.assertEqual(join_res.status_code, 200)
+        self.assertIn(b'id="lobby-method-tabs"', join_res.data)
+        self.assertIn(b'id="lobby-spotify-panel"', join_res.data)
+        self.assertIn(b'id="lobby-link-panel"', join_res.data)
+        self.assertEqual(join_res.data.count(b'id="lobby-screen"'), 1)
 
         res_empty = self.client.post("/setup", data={"player_name": [""], "playlist_link": [""]})
         self.assertEqual(res_empty.status_code, 302)
@@ -242,6 +254,15 @@ class TestWebApp(unittest.TestCase):
         rev = self.client.post("/api/reveal").get_json()
         self.assertEqual(rev["title"], current_title)
         self.assertGreaterEqual(rev["scores"]["Alice"], 400)
+        self.assertTrue(rev["round_outcomes"]["Alice"]["song_correct"])
+        self.assertFalse(rev["round_outcomes"]["Alice"]["artist_correct"])
+        self.assertTrue(rev["round_outcomes"]["Alice"]["owner_correct"])
+
+        post = self.client.get(f"/api/room/{code}/state", headers={"X-Player-Token": token}).get_json()
+        lb_alice = post["leaderboard"][0]
+        self.assertTrue(lb_alice["song_correct"])
+        self.assertFalse(lb_alice["artist_correct"])
+        self.assertTrue(lb_alice["owner_correct"])
 
         # Majority skip (1/1 joined) advances to next song and pauses playback
         skip_res = self.client.post(
@@ -441,6 +462,86 @@ class TestWebApp(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 400)
         self.assertIn("error", res.get_json())
+
+    def test_host_spotify_status_logout_and_self_register(self) -> None:
+        import time
+
+        self.client.get("/host")
+        code = self.client.get("/api/lobby/state").get_json()["room_code"]
+
+        # Disconnected host status
+        self.spotify.has_cached_token.return_value = False
+        disc = self.client.get("/api/host/spotify").get_json()
+        self.assertFalse(disc["connected"])
+        self.assertEqual(disc["devices"], [])
+
+        # Host self-register with use_host_spotify fails with 401 when disconnected
+        unauth = self.client.post(
+            f"/api/room/{code}/register",
+            json={
+                "name": "Host",
+                "source_type": "liked_songs",
+                "use_host_spotify": True,
+            },
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        # Connected host status returns playlists and active device
+        self.spotify.has_cached_token.return_value = True
+        self.spotify.fetch_host_status.return_value = {
+            "connected": True,
+            "id": "host123",
+            "display_name": "Nestor",
+            "playlists": [
+                {"id": "hpl1", "name": "Party Mix", "tracks_total": 30, "owner": "Nestor", "is_spotify_generated": False}
+            ],
+            "devices": [{"id": "dev1", "name": "MacBook", "type": "Computer", "is_active": True}],
+            "active_device": {"id": "dev1", "name": "MacBook", "type": "Computer", "is_active": True},
+        }
+        conn = self.client.get("/api/host/spotify").get_json()
+        self.assertTrue(conn["connected"])
+        self.assertEqual(conn["display_name"], "Nestor")
+        self.assertEqual(conn["active_device"]["name"], "MacBook")
+
+        # Host registers using host Spotify
+        reg = self.client.post(
+            f"/api/room/{code}/register",
+            json={
+                "name": "Nestor",
+                "source_type": "spotify_playlist",
+                "source_value": "hpl1",
+                "source_label": "Party Mix",
+                "use_host_spotify": True,
+                "spotify_user": "Nestor",
+            },
+        )
+        self.assertEqual(reg.status_code, 200)
+        self.assertTrue(reg.get_json()["waiting"])
+
+        lobby_players = self.client.get("/api/lobby/state").get_json()["lobby_players"]
+        self.assertEqual(len(lobby_players), 1)
+        self.assertTrue(lobby_players[0]["spotify_connected"])
+
+        # Starting the game fetches host tracks with token_info=None (uses sp.client)
+        self.spotify.fetch_user_source_songs.return_value = [
+            Song(player="Nestor", title="Host Track", artist="Artist H", uri="spotify:track:h1", duration_ms=140_000)
+        ]
+        start_res = self.client.post("/api/setup/start", json={"players": []})
+        self.assertEqual(start_res.status_code, 202)
+        for _ in range(50):
+            prog = self.client.get("/api/setup/progress").get_json()
+            if prog["status"] in {"done", "error"}:
+                break
+            time.sleep(0.02)
+        self.assertEqual(prog["status"], "done")
+        self.spotify.fetch_user_source_songs.assert_called_once()
+        self.assertIsNone(self.spotify.fetch_user_source_songs.call_args.kwargs.get("token_info"))
+
+        # Logout clears host token cache
+        logout_res = self.client.post("/api/host/spotify/logout")
+        self.assertEqual(logout_res.status_code, 200)
+        self.assertFalse(logout_res.get_json()["connected"])
+        self.spotify.clear_cached_token.assert_called()
 
 
 if __name__ == "__main__":

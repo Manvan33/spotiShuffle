@@ -29,7 +29,7 @@
     {% if is_host_mode %}
     <div class="host-qr-inline">
         <div class="host-qr-inline-left">
-            <img class="qr-image qr-image-sm" src="{{ url_for('api_qr_svg') }}" alt="QR code to join room {{ room_code }}">
+            <img class="qr-image qr-image-sm" src="{{ url_for('api_qr_svg') }}" alt="QR code to join room {{ room_code }}" data-room-code="{{ room_code }}" data-join-url="{{ join_url }}" tabindex="0" role="button">
         </div>
         <div class="host-qr-inline-right">
             <div class="host-qr-label" data-i18n="host.join_phone">Invite Players</div>
@@ -43,27 +43,10 @@
     {% endif %}
 </main>
 
-<!-- Step 1B: Pre-Game Lobby Self-Registration (Spotify OAuth + Source Picker) -->
+<!-- Step 1B: Pre-Game Lobby Self-Registration (Spotify Account vs Playlist Link) -->
 <main id="lobby-screen" class="card player-card" hidden>
     <h2 data-i18n="lobby.title">Join the Lobby</h2>
     <p class="muted-text" data-i18n="lobby.subtitle">Enter your name and choose your music source.</p>
-
-    <div id="spotify-connect-box" class="spotify-connect-box">
-        <a id="btn-spotify-connect" href="#" class="spotify-login-link">
-            <button type="button" class="spotify-login-btn icon-btn">
-                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
-                <span data-i18n="lobby.connect_spotify">Connect with Spotify</span>
-            </button>
-        </a>
-    </div>
-
-    <div id="spotify-connected-bar" class="spotify-connected-bar" hidden>
-        <span class="spotify-connected-label">
-            <span class="status-dot online"></span>
-            <span id="spotify-connected-name"></span>
-        </span>
-        <button type="button" id="btn-spotify-disconnect" class="link-btn" data-i18n="lobby.disconnect">Disconnect</button>
-    </div>
 
     <form id="lobby-register-form" class="lobby-form">
         <div class="lobby-field">
@@ -71,45 +54,76 @@
             <input type="text" id="lobby-name-input" placeholder="Your name" data-i18n-placeholder="lobby.your_name" required>
         </div>
 
-        <div class="lobby-field">
-            <label data-i18n="lobby.choose_source">Choose your music source</label>
-            <div id="lobby-source-chips" class="source-chip-grid">
-                <button type="button" class="source-chip" data-source="liked_songs" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
-                    <span data-i18n="lobby.src_liked">Liked Songs</span>
-                </button>
-                <button type="button" class="source-chip" data-source="top_medium" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
-                    <span data-i18n="lobby.src_top_medium">Top Tracks (6 months)</span>
-                </button>
-                <button type="button" class="source-chip" data-source="top_short" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                    <span data-i18n="lobby.src_top_short">Top Tracks (4 weeks)</span>
-                </button>
-                <button type="button" class="source-chip" data-source="top_long" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                    <span data-i18n="lobby.src_top_long">Top Tracks (All time)</span>
-                </button>
-                <button type="button" class="source-chip" data-source="spotify_playlist" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-                    <span data-i18n="lobby.src_playlist">My Spotify Playlist</span>
-                </button>
-                <button type="button" class="source-chip active" data-source="playlist_url">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-                    <span data-i18n="lobby.src_url">Paste Playlist Link</span>
-                </button>
+        <div id="lobby-method-tabs" class="lobby-method-tabs" role="tablist" aria-label="Music source method">
+            <button type="button" class="lobby-method-tab active" role="tab" aria-selected="true" data-method="spotify">
+                <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
+                <span data-i18n="lobby.method_spotify">Spotify Account</span>
+            </button>
+            <button type="button" class="lobby-method-tab" role="tab" aria-selected="false" data-method="link">
+                <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                <span data-i18n="lobby.method_link">Playlist Link</span>
+            </button>
+        </div>
+
+        <div id="lobby-spotify-panel" class="lobby-panel">
+            <div id="spotify-connect-box" class="spotify-connect-box">
+                <p class="muted-text lobby-hint" data-i18n="lobby.spotify_hint">Connect Spotify to pick your Liked Songs, Top Tracks, or personal playlists.</p>
+                <a id="btn-spotify-connect" href="#" class="spotify-login-link">
+                    <button type="button" class="spotify-login-btn icon-btn">
+                        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
+                        <span data-i18n="lobby.connect_spotify">Connect with Spotify</span>
+                    </button>
+                </a>
+            </div>
+
+            <div id="spotify-connected-bar" class="spotify-connected-bar" hidden>
+                <span class="spotify-connected-label">
+                    <span class="status-dot online"></span>
+                    <span id="spotify-connected-name"></span>
+                </span>
+                <button type="button" id="btn-spotify-disconnect" class="link-btn" data-i18n="lobby.disconnect">Disconnect</button>
+            </div>
+
+            <div id="lobby-spotify-sources" class="lobby-field" hidden>
+                <label data-i18n="lobby.choose_source">Choose your music source</label>
+                <div id="lobby-source-chips" class="source-chip-grid">
+                    <button type="button" class="source-chip active" data-source="liked_songs">
+                        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+                        <span data-i18n="lobby.src_liked">Liked Songs</span>
+                    </button>
+                    <button type="button" class="source-chip" data-source="top_medium">
+                        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                        <span data-i18n="lobby.src_top_medium">Top Tracks (6 months)</span>
+                    </button>
+                    <button type="button" class="source-chip" data-source="top_short">
+                        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                        <span data-i18n="lobby.src_top_short">Top Tracks (4 weeks)</span>
+                    </button>
+                    <button type="button" class="source-chip" data-source="top_long">
+                        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                        <span data-i18n="lobby.src_top_long">Top Tracks (All time)</span>
+                    </button>
+                    <button type="button" class="source-chip source-chip-wide" data-source="spotify_playlist">
+                        <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+                        <span data-i18n="lobby.src_playlist">My Spotify Playlist</span>
+                    </button>
+                </div>
+            </div>
+
+            <div id="lobby-playlist-picker" class="lobby-field" hidden>
+                <select id="lobby-playlist-select" class="lobby-select"></select>
+                <p id="lobby-spotify-gen-note" class="muted-text lobby-note" hidden data-i18n="lobby.spotify_gen_note">
+                    Note: Spotify blocks API access to some algorithmic playlists (Wrapped/Daylist). Use Liked Songs or Top Tracks instead!
+                </p>
             </div>
         </div>
 
-        <div id="lobby-playlist-picker" class="lobby-field" hidden>
-            <select id="lobby-playlist-select" class="lobby-select"></select>
-            <p id="lobby-spotify-gen-note" class="muted-text lobby-note" hidden data-i18n="lobby.spotify_gen_note">
-                Note: Spotify blocks API access to some algorithmic playlists (Wrapped/Daylist). Use Liked Songs or Top Tracks instead!
-            </p>
-        </div>
-
-        <div id="lobby-url-picker" class="lobby-field">
-            <input type="url" id="lobby-url-input" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder">
+        <div id="lobby-link-panel" class="lobby-panel" hidden>
+            <div id="lobby-url-picker" class="lobby-field">
+                <label for="lobby-url-input" data-i18n="lobby.url_label">Spotify playlist link</label>
+                <input type="url" id="lobby-url-input" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder">
+                <p class="muted-text lobby-hint" data-i18n="lobby.url_hint">No Spotify login needed — paste any public playlist link.</p>
+            </div>
         </div>
 
         <button type="submit" id="btn-lobby-submit" class="start-game-btn" data-i18n="lobby.join_btn">Ready — Join Lobby</button>
@@ -243,95 +257,4 @@
     {% else %}
     <button type="button" id="btn-rejoin-new" style="margin-top: 20px; width: 100%;" data-i18n="play.join_another">Join Another Game</button>
     {% endif %}
-</main>
-
-<!-- Step 1B: Pre-Game Lobby Self-Registration (Spotify OAuth + Source Picker) -->
-<main id="lobby-screen" class="card player-card" hidden>
-    <h2 data-i18n="lobby.title">Join the Lobby</h2>
-    <p class="muted-text" data-i18n="lobby.subtitle">Enter your name and choose your music source.</p>
-
-    <div id="spotify-connect-box" class="spotify-connect-box">
-        <a id="btn-spotify-connect" href="#" class="spotify-login-link">
-            <button type="button" class="spotify-login-btn icon-btn">
-                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14.5c2.5-1 5.5-1 8 .5"/><path d="M7 11.5c3-1.2 7-1.2 10 .5"/><path d="M6.5 8.5c3.5-1.2 8-1.2 11.5.5"/></svg>
-                <span data-i18n="lobby.connect_spotify">Connect with Spotify</span>
-            </button>
-        </a>
-    </div>
-
-    <div id="spotify-connected-bar" class="spotify-connected-bar" hidden>
-        <span class="spotify-connected-label">
-            <span class="status-dot online"></span>
-            <span id="spotify-connected-name"></span>
-        </span>
-        <button type="button" id="btn-spotify-disconnect" class="link-btn" data-i18n="lobby.disconnect">Disconnect</button>
-    </div>
-
-    <form id="lobby-register-form" class="lobby-form">
-        <div class="lobby-field">
-            <label for="lobby-name-input" data-i18n="lobby.your_name">Your name</label>
-            <input type="text" id="lobby-name-input" placeholder="Your name" data-i18n-placeholder="lobby.your_name" required>
-        </div>
-
-        <div class="lobby-field">
-            <label data-i18n="lobby.choose_source">Choose your music source</label>
-            <div id="lobby-source-chips" class="source-chip-grid">
-                <button type="button" class="source-chip" data-source="liked_songs" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
-                    <span data-i18n="lobby.src_liked">Liked Songs</span>
-                </button>
-                <button type="button" class="source-chip" data-source="top_medium" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
-                    <span data-i18n="lobby.src_top_medium">Top Tracks (6 months)</span>
-                </button>
-                <button type="button" class="source-chip" data-source="top_short" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                    <span data-i18n="lobby.src_top_short">Top Tracks (4 weeks)</span>
-                </button>
-                <button type="button" class="source-chip" data-source="top_long" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-                    <span data-i18n="lobby.src_top_long">Top Tracks (All time)</span>
-                </button>
-                <button type="button" class="source-chip" data-source="spotify_playlist" data-requires-spotify="true">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-                    <span data-i18n="lobby.src_playlist">My Spotify Playlist</span>
-                </button>
-                <button type="button" class="source-chip active" data-source="playlist_url">
-                    <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-                    <span data-i18n="lobby.src_url">Paste Playlist Link</span>
-                </button>
-            </div>
-        </div>
-
-        <div id="lobby-playlist-picker" class="lobby-field" hidden>
-            <select id="lobby-playlist-select" class="lobby-select"></select>
-            <p id="lobby-spotify-gen-note" class="muted-text lobby-note" hidden data-i18n="lobby.spotify_gen_note">
-                Note: Spotify blocks API access to some algorithmic playlists (Wrapped/Daylist). Use Liked Songs or Top Tracks instead!
-            </p>
-        </div>
-
-        <div id="lobby-url-picker" class="lobby-field">
-            <input type="url" id="lobby-url-input" placeholder="https://open.spotify.com/playlist/..." data-i18n-placeholder="setup.playlist_placeholder">
-        </div>
-
-        <button type="submit" id="btn-lobby-submit" class="start-game-btn" data-i18n="lobby.join_btn">Ready — Join Lobby</button>
-    </form>
-</main>
-
-<!-- Step 1C: Waiting Room (once registered in Lobby, before Host starts) -->
-<main id="lobby-waiting-screen" class="card player-card" hidden>
-    <div class="waiting-pulse" aria-hidden="true"></div>
-    <h2 data-i18n="lobby.waiting_title">You're in the Lobby!</h2>
-    <p class="muted-text" data-i18n="lobby.waiting_hint">Waiting for the host to start the game...</p>
-    <div class="waiting-source-pill">
-        <span data-i18n="lobby.your_source">Your source:</span>
-        <strong id="waiting-my-source"></strong>
-    </div>
-
-    <div class="mobile-leaderboard">
-        <h3 data-i18n="lobby.players_ready">Players ready</h3>
-        <div id="waiting-players-list"></div>
-    </div>
-
-    <button type="button" id="btn-lobby-edit" class="secondary" style="margin-top: 16px; width: 100%;" data-i18n="lobby.edit_source">Change my selection</button>
 </main>
