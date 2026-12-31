@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import spotipy
-from spotipy.cache_handler import MemoryCacheHandler
+from spotipy.cache_handler import CacheFileHandler, MemoryCacheHandler
 from spotipy.oauth2 import SpotifyOAuth
 
-from spotishuffle.config import BASE_DIR, Config
+from spotishuffle.config import Config
 
 PLAYER_SOURCE_TYPES = (
     "playlist_url",
@@ -56,29 +57,55 @@ class SpotifyService:
     def __init__(self, config: Config | None = None, client: spotipy.Spotify | None = None) -> None:
         self._config = config or Config()
         self._client = client
+        self._injected_client = client is not None
+
+    def uses_web_oauth(self) -> bool:
+        """Return True when host OAuth should run via the Flask web callback instead of loopback."""
+        parsed = urlparse(self._config.spotify_redirect_uri)
+        return (
+            parsed.scheme == "https"
+            or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or parsed.path in {"/auth/spotify/callback", "/auth/host/callback"}
+        )
 
     @property
     def client(self) -> spotipy.Spotify:
         if self._client is None:
+            self._config.cache_path.parent.mkdir(parents=True, exist_ok=True)
             self._client = spotipy.Spotify(
                 auth_manager=SpotifyOAuth(
                     scope=self._config.spotify_scope,
                     redirect_uri=self._config.spotify_redirect_uri,
-                    open_browser=True,
+                    open_browser=not self.uses_web_oauth(),
+                    cache_handler=CacheFileHandler(cache_path=str(self._config.cache_path)),
                 )
             )
         return self._client
 
     def has_cached_token(self) -> bool:
         """Return True if an injected client or local OAuth cache already exists."""
-        return self._client is not None or (BASE_DIR / ".cache").exists()
+        if self._injected_client:
+            return True
+        return self._config.cache_path.exists() and self._config.cache_path.stat().st_size > 0
 
-    def get_authorize_url(self) -> str | None:
+    def clear_cached_token(self) -> None:
+        """Remove the cached host Spotify OAuth token file if present."""
+        self._config.cache_path.unlink(missing_ok=True)
+
+    def get_authorize_url(self, state: str | None = None) -> str | None:
         """Return the Spotify OAuth authorization URL if available."""
         auth_manager = getattr(self.client, "auth_manager", None)
         if auth_manager is not None and hasattr(auth_manager, "get_authorize_url"):
+            if state is not None:
+                return auth_manager.get_authorize_url(state=state)
             return auth_manager.get_authorize_url()
         return None
+
+    def complete_host_auth(self, code: str) -> None:
+        """Exchange a web OAuth authorization code and persist the host token in cache_path."""
+        auth_manager = getattr(self.client, "auth_manager", None)
+        if auth_manager is not None and hasattr(auth_manager, "get_access_token"):
+            auth_manager.get_access_token(code=code, as_dict=False, check_cache=False)
 
     def ensure_authenticated(self) -> None:
         """Trigger Spotify OAuth flow ahead of playlist fetching if needed."""

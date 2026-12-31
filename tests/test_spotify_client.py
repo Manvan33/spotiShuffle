@@ -115,6 +115,37 @@ class TestSpotifyService(unittest.TestCase):
             limit=50, offset=0, time_range="medium_term"
         )
 
+    def test_uses_web_oauth_and_custom_cache_path(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from spotishuffle.config import Config
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "nested" / ".cache"
+
+            web_cfg = Config(
+                spotify_redirect_uri="https://songsroulette.home.manvan.fr/auth/spotify/callback",
+                cache_path=cache_file,
+            )
+            web_service = SpotifyService(config=web_cfg)
+            self.assertTrue(web_service.uses_web_oauth())
+            self.assertFalse(web_service.has_cached_token())
+
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text('{"access_token": "abc"}', encoding="utf-8")
+            self.assertTrue(web_service.has_cached_token())
+
+            web_service.clear_cached_token()
+            self.assertFalse(web_service.has_cached_token())
+
+            local_cfg = Config(
+                spotify_redirect_uri="http://127.0.0.1:8888/callback",
+                cache_path=cache_file,
+            )
+            local_service = SpotifyService(config=local_cfg)
+            self.assertFalse(local_service.uses_web_oauth())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,9 +25,15 @@ class Config:
         "SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"
     )
     player_redirect_uri: str | None = os.getenv("SPOTIPY_PLAYER_REDIRECT_URI") or None
+    cache_path: Path = Path(os.getenv("SPOTIPY_CACHE_PATH", str(BASE_DIR / ".cache")))
     players_file: Path = Path(os.getenv("SPOTISHUFFLE_PLAYERS_FILE", str(BASE_DIR / "players.json")))
     host: str = os.getenv("SPOTISHUFFLE_HOST", "127.0.0.1")
     port: int = int(os.getenv("SPOTISHUFFLE_PORT", "5001"))
     debug: bool = os.getenv("SPOTISHUFFLE_DEBUG", "false").lower() in {"1", "true", "yes"}
+    secure_cookies: bool = os.getenv("SPOTISHUFFLE_SECURE_COOKIES", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     secret_key: str = os.getenv("FLASK_SECRET_KEY") or os.urandom(24).hex()
     auto_reveal_seconds: int = int(os.getenv("SPOTISHUFFLE_AUTO_REVEAL_SECONDS", "30"))

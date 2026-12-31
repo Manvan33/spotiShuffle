@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+.cache
+.python-version
+players.json
+__pycache__
+*.pyc
+*.pyo
+tests
+.DS_Store

@@ -370,6 +370,78 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(active_state["total"], 2)
         self.assertIn("Louis", active_state["players"])
 
+    def test_healthz_endpoint(self) -> None:
+        res = self.client.get("/healthz")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"status": "ok"})
+
+    def test_host_web_oauth_setup_flow(self) -> None:
+        import time
+        from urllib.parse import parse_qs, urlparse
+
+        token_ready = {"done": False}
+        self.spotify.uses_web_oauth.return_value = True
+        self.spotify.has_cached_token.side_effect = lambda: token_ready["done"]
+        self.spotify.get_authorize_url.side_effect = (
+            lambda state=None: f"https://accounts.spotify.com/authorize?state={state}"
+        )
+
+        def fake_complete(code: str) -> None:
+            self.assertEqual(code, "host_code_123")
+            token_ready["done"] = True
+
+        self.spotify.complete_host_auth.side_effect = fake_complete
+        self.spotify.fetch_playlist_songs.return_value = [
+            Song(player="Alice", title="T1", artist="A1", uri="spotify:track:1", duration_ms=100_000)
+        ]
+
+        start_res = self.client.post(
+            "/api/setup/start",
+            json={"players": [{"name": "Alice", "link": "https://open.spotify.com/playlist/abc"}]},
+        )
+        self.assertEqual(start_res.status_code, 202)
+
+        auth_url = None
+        for _ in range(50):
+            prog = self.client.get("/api/setup/progress").get_json()
+            if prog["status"] == "auth" and prog.get("auth_url"):
+                auth_url = prog["auth_url"]
+                break
+            time.sleep(0.02)
+
+        self.assertIsNotNone(auth_url)
+        state = parse_qs(urlparse(auth_url).query)["state"][0]
+        self.assertTrue(state.startswith("host_"))
+
+        cb_res = self.client.get(f"/auth/spotify/callback?code=host_code_123&state={state}")
+        self.assertEqual(cb_res.status_code, 200)
+        self.assertIn(b"Spotify connected", cb_res.data)
+        self.spotify.complete_host_auth.assert_called_once_with("host_code_123")
+
+        prog = {}
+        for _ in range(50):
+            prog = self.client.get("/api/setup/progress").get_json()
+            if prog["status"] in {"done", "error"}:
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(prog["status"], "done")
+        self.assertEqual(prog["tracks_loaded"], 1)
+
+    def test_register_rejects_angle_brackets_in_name(self) -> None:
+        self.client.get("/host")
+        code = self.client.get("/api/lobby/state").get_json()["room_code"]
+        res = self.client.post(
+            f"/api/room/{code}/register",
+            json={
+                "name": "<script>alert(1)</script>",
+                "source_type": "playlist_url",
+                "source_value": "https://open.spotify.com/playlist/abc",
+            },
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("error", res.get_json())
+
 
 if __name__ == "__main__":
     unittest.main()

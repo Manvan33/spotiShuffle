@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import io
 import logging
 import re
@@ -26,6 +27,17 @@ logger = logging.getLogger(__name__)
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_player_name(name: str) -> str | None:
+    """Validate a player display name against empty, angle-bracket, or overly long input."""
+    if not name:
+        return "Please enter your name."
+    if len(name) > 64:
+        return "Player name must be 64 characters or fewer."
+    if re.search(r"[<>]", name):
+        return "Player name cannot contain '<' or '>'."
+    return None
 
 
 def _parse_songs_per_player(raw: Any) -> int | None:
@@ -99,13 +111,28 @@ def create_app(
         static_folder=str(BASE_DIR / "static"),
     )
     app.secret_key = cfg.secret_key
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = cfg.secure_cookies
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)  # type: ignore[method-assign]
 
     setup_lock = threading.Lock()
     oauth_lock = threading.Lock()
+    pending_host_oauth: dict[str, Any] = {
+        "state": None,
+        "event": None,
+        "error": None,
+        "redirect_to": None,
+    }
     player_oauth_tokens: dict[str, dict[str, Any]] = {}
     lyrics_cache: dict[str, str | None] = {}
+
+    def _clear_host_cache() -> None:
+        clear_fn = getattr(sp, "clear_cached_token", None)
+        if callable(clear_fn):
+            clear_fn()
+        else:
+            cfg.cache_path.unlink(missing_ok=True)
 
     def _get_player_redirect_uri() -> str:
         if cfg.player_redirect_uri:
@@ -169,30 +196,71 @@ def create_app(
         players_map: dict[str, str] = {}
 
         if not sp.has_cached_token():
-            auth_url = sp.get_authorize_url()
-            _set_setup_state(
-                status="auth",
-                step="Waiting for Spotify login...",
-                detail="Click the button below to authorize Spotify in your browser.",
-                percent=5,
-                auth_url=auth_url,
+            is_web_oauth = callable(getattr(sp, "uses_web_oauth", None)) and (
+                sp.uses_web_oauth() is True
             )
-            try:
-                sp.ensure_authenticated()
-            except SpotifyOauthError as exc:
-                logger.warning("Spotify OAuth error: %s", exc)
-                if "invalid_grant" in str(exc):
-                    (BASE_DIR / ".cache").unlink(missing_ok=True)
+            if is_web_oauth:
+                host_state = f"host_{secrets.token_urlsafe(16)}"
+                ev = threading.Event()
+                with oauth_lock:
+                    pending_host_oauth.update(
+                        {
+                            "state": host_state,
+                            "event": ev,
+                            "error": None,
+                            "redirect_to": None,
+                        }
+                    )
+                auth_url = sp.get_authorize_url(state=host_state)
                 _set_setup_state(
-                    status="error",
-                    step="Spotify authentication failed",
-                    detail="",
-                    percent=0,
-                    auth_url=None,
-                    error="Spotify authentication failed. Please try again.",
+                    status="auth",
+                    step="Waiting for Spotify login...",
+                    detail="Click the button below to authorize Spotify in your browser.",
+                    percent=5,
+                    auth_url=auth_url,
                 )
-                return
-            _set_setup_state(auth_url=None)
+                completed = ev.wait(timeout=300)
+                with oauth_lock:
+                    err = pending_host_oauth.get("error")
+                    if pending_host_oauth.get("event") is ev:
+                        pending_host_oauth["state"] = None
+                        pending_host_oauth["event"] = None
+                if not completed or err or not sp.has_cached_token():
+                    _set_setup_state(
+                        status="error",
+                        step="Spotify authentication failed",
+                        detail="",
+                        percent=0,
+                        auth_url=None,
+                        error=err or "Spotify authentication timed out. Please try again.",
+                    )
+                    return
+                _set_setup_state(auth_url=None)
+            else:
+                auth_url = sp.get_authorize_url()
+                _set_setup_state(
+                    status="auth",
+                    step="Waiting for Spotify login...",
+                    detail="Click the button below to authorize Spotify in your browser.",
+                    percent=5,
+                    auth_url=auth_url,
+                )
+                try:
+                    sp.ensure_authenticated()
+                except SpotifyOauthError as exc:
+                    logger.warning("Spotify OAuth error: %s", exc)
+                    if "invalid_grant" in str(exc):
+                        _clear_host_cache()
+                    _set_setup_state(
+                        status="error",
+                        step="Spotify authentication failed",
+                        detail="",
+                        percent=0,
+                        auth_url=None,
+                        error="Spotify authentication failed. Please try again.",
+                    )
+                    return
+                _set_setup_state(auth_url=None)
 
         for idx, entry in enumerate(player_sources, start=1):
             player = entry["name"]
@@ -239,9 +307,7 @@ def create_app(
             except SpotifyOauthError as exc:
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
                 if not token_info and "invalid_grant" in str(exc):
-                    cache_file = BASE_DIR / ".cache"
-                    if cache_file.exists():
-                        cache_file.unlink(missing_ok=True)
+                    _clear_host_cache()
                 _set_setup_state(
                     status="error",
                     step="Spotify authentication failed",
@@ -314,6 +380,10 @@ def create_app(
             error=None,
         )
 
+    @app.route("/healthz")
+    def healthz():
+        return jsonify({"status": "ok"})
+
     @app.route("/")
     def index():
         return render_template("landing.html")
@@ -372,9 +442,7 @@ def create_app(
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
                 auth_error = True
                 if "invalid_grant" in str(exc):
-                    cache_file = BASE_DIR / ".cache"
-                    if cache_file.exists():
-                        cache_file.unlink(missing_ok=True)
+                    _clear_host_cache()
                 break
             except SpotifyException as exc:
                 logger.warning("Error loading playlist for %s (%s): %s", player, link, exc)
@@ -431,6 +499,9 @@ def create_app(
             clean_name = str(entry.get("name", "")).strip()
             clean_link = str(entry.get("link", "")).strip()
             if clean_name and clean_link:
+                name_error = _validate_player_name(clean_name)
+                if name_error:
+                    return jsonify({"error": name_error}), 400
                 manual_players[clean_name] = clean_link
 
         lobby_entries = gm.get_lobby_player_entries()
@@ -518,8 +589,90 @@ def create_app(
         oauth = sp.create_player_oauth(redirect_uri=redirect_uri, state=state)
         return redirect(oauth.get_authorize_url())
 
+    @app.route("/auth/host/login")
+    def auth_host_login():
+        host_state = f"host_{secrets.token_urlsafe(16)}"
+        with oauth_lock:
+            pending_host_oauth.update(
+                {
+                    "state": host_state,
+                    "event": None,
+                    "error": None,
+                    "redirect_to": "/host",
+                }
+            )
+        auth_url = sp.get_authorize_url(state=host_state)
+        if not auth_url:
+            flash("Spotify authorization URL is unavailable. Check Spotify credentials.", "error")
+            return redirect(url_for("host_setup"))
+        return redirect(auth_url)
+
     @app.route("/auth/spotify/callback")
+    @app.route("/auth/host/callback")
     def auth_spotify_callback():
+        code = request.args.get("code")
+        state = request.args.get("state") or ""
+
+        host_ev: threading.Event | None = None
+        host_redirect_to: str | None = None
+        is_host_callback = False
+        with oauth_lock:
+            expected_host_state = pending_host_oauth.get("state")
+            if expected_host_state and hmac.compare_digest(state, expected_host_state):
+                is_host_callback = True
+                pending_host_oauth["state"] = None
+                host_ev = pending_host_oauth.get("event")
+                host_redirect_to = pending_host_oauth.get("redirect_to")
+                pending_host_oauth["redirect_to"] = None
+
+        if is_host_callback:
+            if request.args.get("error") or not code:
+                with oauth_lock:
+                    pending_host_oauth["error"] = "Spotify authorization was denied."
+                if host_ev is not None:
+                    host_ev.set()
+                if host_redirect_to:
+                    flash("Spotify authorization was denied.", "error")
+                    return redirect(host_redirect_to)
+                return (
+                    "<!doctype html><html><body><p>Spotify authorization was denied.</p>"
+                    '<p><a href="/host">Back to SongsRoulette</a></p></body></html>',
+                    400,
+                )
+
+            try:
+                sp.complete_host_auth(code)
+            except Exception as exc:
+                logger.warning("Host Spotify OAuth callback error: %s", exc)
+                with oauth_lock:
+                    pending_host_oauth["error"] = "Spotify token exchange failed."
+                if host_ev is not None:
+                    host_ev.set()
+                if host_redirect_to:
+                    flash("Spotify token exchange failed.", "error")
+                    return redirect(host_redirect_to)
+                return (
+                    "<!doctype html><html><body><p>Spotify token exchange failed.</p>"
+                    '<p><a href="/host">Back to SongsRoulette</a></p></body></html>',
+                    502,
+                )
+
+            with oauth_lock:
+                pending_host_oauth["error"] = None
+            if host_ev is not None:
+                host_ev.set()
+            if host_redirect_to:
+                flash("Spotify connected!", "success")
+                return redirect(host_redirect_to)
+            return (
+                "<!doctype html><html><body>"
+                "<p>Spotify connected! You can close this tab.</p>"
+                '<p><a href="/host">Back to SongsRoulette</a></p>'
+                "<script>window.close()</script>"
+                "</body></html>",
+                200,
+            )
+
         next_url = session.pop("oauth_next", "/")
         expected_state = session.pop("oauth_state", None)
         redirect_uri = session.pop("oauth_redirect_uri", _get_player_redirect_uri())
@@ -527,9 +680,7 @@ def create_app(
         if request.args.get("error"):
             return redirect(f"{next_url}?auth_error=denied")
 
-        code = request.args.get("code")
-        state = request.args.get("state")
-        if not code or (expected_state and state != expected_state):
+        if not code or (expected_state and not hmac.compare_digest(state, expected_state)):
             return redirect(f"{next_url}?auth_error=invalid_state")
 
         try:
@@ -604,8 +755,9 @@ def create_app(
         if existing_token is not None and not isinstance(existing_token, str):
             existing_token = None
 
-        if not name:
-            return jsonify({"error": "Please enter your name."}), 400
+        name_error = _validate_player_name(name)
+        if name_error:
+            return jsonify({"error": name_error}), 400
         if source_type not in PLAYER_SOURCE_TYPES:
             return jsonify({"error": "Invalid music source type."}), 400
 

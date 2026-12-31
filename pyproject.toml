@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "flask>=3.1.2",
+    "gunicorn>=23.0.0",
     "python-dotenv>=1.2.1",
     "segno>=1.6.6",
     "spotipy>=2.25.2",

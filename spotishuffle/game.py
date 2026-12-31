@@ -140,6 +140,7 @@ class PlayerStore:
         return {}
 
     def save(self, players: dict[str, str]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             json.dumps(players, indent=4, ensure_ascii=False) + "\n",
             encoding="utf-8",
