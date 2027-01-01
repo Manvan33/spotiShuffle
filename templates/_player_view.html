@@ -26,6 +26,16 @@
         <div id="seat-list" class="choice-grid"></div>
     </div>
 
+    <div id="room-not-found-cta" class="room-not-found-cta" hidden>
+        <p class="muted-text" data-i18n="play.host_new_hint">Want to start a new game instead?</p>
+        <a href="{{ url_for('host_setup') }}" class="host-new-link">
+            <button type="button" class="secondary icon-btn" style="width: 100%;">
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+                <span data-i18n="play.host_new_game">Host a New Game</span>
+            </button>
+        </a>
+    </div>
+
     {% if is_host_mode %}
     <div class="host-qr-inline">
         <div class="host-qr-inline-left">
@@ -165,6 +175,16 @@
         </div>
     </div>
 
+    <!-- 1st Reveal Flip: Full Square Album Cover + Title + Artist + Owner Showcase -->
+    <div id="p-reveal-showcase" class="reveal-showcase" hidden>
+        <div class="showcase-art-wrap">
+            <img id="p-showcase-art" class="showcase-art" src="" alt="Album Art">
+        </div>
+        <h2 id="p-showcase-title" class="showcase-title">Song Title</h2>
+        <p id="p-showcase-artist" class="showcase-artist">Artist</p>
+        <div id="p-showcase-owner" class="showcase-owner" hidden></div>
+    </div>
+
     <!-- Compact Track Header -->
     <div id="p-track-header" class="track-header">
         <img id="p-album-art" class="mobile-art" src="" alt="Album Art" hidden>
@@ -172,6 +192,20 @@
             <h2 id="p-song-title" class="mobile-title">Song Title</h2>
             <h3 id="p-song-artist" class="mobile-artist">Artist</h3>
             <div id="p-song-owner" class="mobile-owner" hidden></div>
+        </div>
+        <button type="button" id="btn-like-track" class="secondary like-track-btn track-header-like-btn icon-btn" hidden title="Like on Spotify" aria-label="Like on Spotify" aria-pressed="false">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+        </button>
+    </div>
+
+    <!-- Client-side Track Progress Bar (shown after reveal) -->
+    <div id="p-track-progress" class="track-progress-bar" hidden>
+        <div class="track-progress-track">
+            <div id="p-track-progress-fill" class="track-progress-fill"></div>
+        </div>
+        <div class="track-progress-times">
+            <span id="p-track-elapsed">0:00</span>
+            <span id="p-track-remaining">-0:00</span>
         </div>
     </div>
 
@@ -232,9 +266,6 @@
         <button type="button" id="btn-vote-skip" class="skip-btn-primary icon-btn">
             <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="5" width="2.5" height="14" rx="1"/></svg>
             <span id="btn-vote-skip-label">Vote Skip (0/1)</span>
-        </button>
-        <button type="button" id="btn-like-track" class="secondary like-track-btn icon-btn" title="Like on Spotify" aria-label="Like on Spotify" aria-pressed="false">
-            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
         </button>
         <button type="button" id="btn-p-lyrics" class="secondary lyrics-bar-btn icon-btn">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h7"/><circle cx="17.5" cy="17.5" r="2.5"/><path d="M20 17.5V10"/></svg>

@@ -564,6 +564,51 @@ class TestGameManager(unittest.TestCase):
             gm.advance()
         self.assertEqual(set(first_game_uris) & set(second_game_uris), set())
 
+    def test_last_three_rounds_hide_scores_and_ranking_but_keep_outcomes(self) -> None:
+        gm = GameManager(rng=random.Random(11))
+        songs = [
+            Song(player="Alice" if i % 2 == 0 else "Bob", title=f"T{i}", artist=f"A{i}", uri=f"spotify:track:t{i}")
+            for i in range(5)
+        ]
+        gm.start_new_game({"Alice": "u1", "Bob": "u2"}, songs, guess_owner=True, guess_song=True)
+        alice_tok = gm.join_player(gm.room_code, "Alice")[0]["token"]
+        bob_tok = gm.join_player(gm.room_code, "Bob")[0]["token"]
+
+        # Rounds 1 & 2 (index 0, 1 of 5): scores visible
+        for _ in range(2):
+            cur = gm.get_current_song()
+            gm.submit_vote(gm.room_code, alice_tok, cur.owners[0], guess_type="owner")
+            gm.reveal_round()
+            st, _ = gm.get_player_state(gm.room_code, alice_tok)
+            self.assertFalse(st["hide_scores"])
+            self.assertIsNotNone(st["my_score"])
+            self.assertIsNotNone(st["leaderboard"][0]["score"])
+            gm.advance()
+
+        # Rounds 3, 4, 5 (last 3 rounds): scores & ranking hidden, per-criterion outcomes kept
+        for _ in range(3):
+            cur = gm.get_current_song()
+            gm.submit_vote(gm.room_code, alice_tok, cur.owners[0], guess_type="owner")
+            gm.submit_vote(gm.room_code, bob_tok, "Alice" if cur.owners[0] == "Bob" else "Bob", guess_type="owner")
+            gm.reveal_round()
+            st, _ = gm.get_player_state(gm.room_code, alice_tok)
+            self.assertTrue(st["hide_scores"])
+            self.assertIsNone(st["my_score"])
+            self.assertIsNone(st["my_points_earned"])
+            self.assertTrue(st["my_correct"])
+            # Leaderboard sorted alphabetically, scores None, outcomes exposed
+            self.assertEqual([e["player"] for e in st["leaderboard"]], ["Alice", "Bob"])
+            self.assertIsNone(st["leaderboard"][0]["score"])
+            self.assertTrue(st["leaderboard"][0]["owner_correct"])
+            self.assertFalse(st["leaderboard"][1]["owner_correct"])
+            gm.advance()
+
+        # Game over: full scores & sorted leaderboard revealed again
+        final_st, _ = gm.get_player_state(gm.room_code, alice_tok)
+        self.assertTrue(final_st["finished"])
+        self.assertGreater(final_st["my_score"], 0)
+        self.assertGreater(final_st["leaderboard"][0]["score"], 0)
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

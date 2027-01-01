@@ -526,8 +526,9 @@
                     els.skipVotesBadge.hidden = true;
                 }
             }
+            const hideScores = Boolean(data.hide_scores);
             if (data.scores) {
-                updateScoreboard(data.scores);
+                updateScoreboard(data.scores, hideScores);
             }
             if (
                 data.finished ||
@@ -560,8 +561,8 @@
                     }
                     els.playerName.textContent = data.revealed_song.owner;
                 }
-                renderRoundResults(data.round_results || []);
-                updateRoundDeltas(data.round_points || {}, data.round_outcomes || {});
+                renderRoundResults(hideScores ? [] : (data.round_results || []));
+                updateRoundDeltas(hideScores ? {} : (data.round_points || {}), data.round_outcomes || {});
             } else {
                 updateRoundDeltas({}, {});
             }
@@ -744,26 +745,32 @@
         }
     }
 
-    function updateScoreboard(scores) {
+    function updateScoreboard(scores, hideScores = false) {
         const currentOrder = Array.from(els.scoreboardList.querySelectorAll(".score-row"));
         const rows = [...currentOrder];
         for (const row of rows) {
             const player = row.dataset.player;
             if (player in scores) {
                 const valEl = row.querySelector(".score-val");
-                const nextRaw = String(scores[player]);
+                const nextRaw = hideScores ? "hidden" : String(scores[player]);
                 if (valEl.dataset.rawScore !== nextRaw) {
                     valEl.dataset.rawScore = nextRaw;
-                    valEl.textContent = formatNumber(scores[player]);
+                    valEl.textContent = hideScores ? "???" : formatNumber(scores[player]);
                 }
             }
         }
 
-        rows.sort((a, b) => {
-            const scoreA = parseInt(a.querySelector(".score-val").dataset.rawScore || "0", 10);
-            const scoreB = parseInt(b.querySelector(".score-val").dataset.rawScore || "0", 10);
-            return scoreB - scoreA;
-        });
+        if (hideScores) {
+            rows.sort((a, b) =>
+                String(a.dataset.player || "").localeCompare(String(b.dataset.player || ""))
+            );
+        } else {
+            rows.sort((a, b) => {
+                const scoreA = parseInt(a.querySelector(".score-val").dataset.rawScore || "0", 10);
+                const scoreB = parseInt(b.querySelector(".score-val").dataset.rawScore || "0", 10);
+                return scoreB - scoreA;
+            });
+        }
 
         const orderChanged = rows.some((row, idx) => row !== currentOrder[idx]);
         if (orderChanged) {

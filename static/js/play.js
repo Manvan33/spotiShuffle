@@ -32,31 +32,219 @@
     let lastLeaderboardKey = null;
     let lastSummaryKey = null;
     let lastFinishedKey = null;
-    const ROUND_TRANSITION_MS = 2000;
+    const ROUND_TRANSITION_MS = 1500;
+    const SKIP_SWIPE_OUT_MS = 380;
     let roundTransitionUntil = 0;
     let roundTransitionTimer = null;
+    let roundSwipeTimer = null;
+    let trackProgressTimer = null;
+    let trackProgressAnchor = null;
+    let revealPhase = "idle"; // "idle" | "charge" | "showcase" | "flip2" | "done"
+    let revealPhaseTimers = [];
+    let seenUnrevealedRoundIndex = null;
+    let scoreCounterRaf = null;
     const likedTrackUris = new Set();
+
+    function clearRevealSequence() {
+        revealPhaseTimers.forEach(clearTimeout);
+        revealPhaseTimers = [];
+        if (scoreCounterRaf) {
+            cancelAnimationFrame(scoreCounterRaf);
+            scoreCounterRaf = null;
+        }
+        revealPhase = "idle";
+        els.playScreen?.classList.remove("deck-charge", "deck-flip-in", "deck-flip-out", "play-screen-pulse");
+    }
+
+    function animateScoreHeadline(el, targetPts) {
+        if (!el || targetPts <= 0) return;
+        if (scoreCounterRaf) cancelAnimationFrame(scoreCounterRaf);
+        const start = performance.now();
+        const dur = 680;
+        const ptsLabel = t("play.pts");
+        const step = (now) => {
+            const p = Math.min(1, (now - start) / dur);
+            const eased = 1 - Math.pow(1 - p, 3);
+            const val = Math.round(targetPts * eased);
+            el.textContent = `+${formatNumber(val)} ${ptsLabel}!`;
+            if (p < 1) {
+                scoreCounterRaf = requestAnimationFrame(step);
+            } else {
+                scoreCounterRaf = null;
+            }
+        };
+        scoreCounterRaf = requestAnimationFrame(step);
+    }
+
+    function startRevealFlipSequence(state, showSongChoice, showArtistChoice) {
+        clearRevealSequence();
+        const expectedIdx = state.index;
+        revealPhase = "charge";
+
+        // Phase 1: 3D Lift & Charge (0 -> 700ms)
+        if (els.playScreen) {
+            els.playScreen.classList.remove("deck-charge", "deck-flip-in", "deck-flip-out");
+            void els.playScreen.offsetWidth;
+            els.playScreen.classList.add("deck-charge");
+        }
+
+        // Phase 2: 1st 3D Flip -> Big Square Cover + Title + Artist + Owner (700ms -> 2350ms)
+        revealPhaseTimers.push(setTimeout(() => {
+            if (lastRoundIndex !== expectedIdx) return;
+            revealPhase = "showcase";
+            if (els.playScreen) {
+                els.playScreen.classList.remove("deck-charge", "deck-flip-out");
+                void els.playScreen.offsetWidth;
+                els.playScreen.classList.add("deck-flip-in");
+            }
+            if (lastState) renderPlayState(lastState);
+        }, 700));
+
+        // Phase 3: 2nd 3D Flip Out (2350ms -> 2630ms)
+        revealPhaseTimers.push(setTimeout(() => {
+            if (lastRoundIndex !== expectedIdx) return;
+            revealPhase = "flip2";
+            if (els.playScreen) {
+                els.playScreen.classList.remove("deck-flip-in");
+                void els.playScreen.offsetWidth;
+                els.playScreen.classList.add("deck-flip-out");
+            }
+        }, 2350));
+
+        // Phase 4: 2nd 3D Flip In -> Points + Chips + Leaderboard (2630ms+)
+        revealPhaseTimers.push(setTimeout(() => {
+            if (lastRoundIndex !== expectedIdx) return;
+            revealPhase = "done";
+            if (els.playScreen) {
+                els.playScreen.classList.remove("deck-flip-out");
+                void els.playScreen.offsetWidth;
+                els.playScreen.classList.add("deck-flip-in");
+            }
+            if (lastState) {
+                const hideScores = Boolean(lastState.hide_scores);
+                const earned = lastState.my_points_earned || 0;
+                const gotAnyRight = Boolean(lastState.my_correct);
+                renderPlayState(lastState);
+                if (!hideScores && earned > 0) {
+                    animateScoreHeadline(els.pRevealHeadline, earned);
+                }
+                if (gotAnyRight) {
+                    els.playScreen?.classList.add("play-screen-pulse");
+                    if (roundConfettiIndex !== expectedIdx && window.SRConfetti) {
+                        const perfect =
+                            (!showSongChoice || lastState.my_song_correct) &&
+                            (!showArtistChoice || lastState.my_artist_correct) &&
+                            (!lastState.guess_owner || lastState.my_owner_correct);
+                        roundConfettiIndex = expectedIdx;
+                        window.SRConfetti.launch({
+                            count: perfect ? 62 : 28,
+                            durationMs: 2100,
+                            originY: 0.35,
+                        });
+                    }
+                }
+            }
+        }, 2630));
+    }
+
+    function formatClockMs(ms) {
+        const totalSec = Math.max(0, Math.floor(ms / 1000));
+        const m = Math.floor(totalSec / 60);
+        const s = totalSec % 60;
+        return `${m}:${String(s).padStart(2, "0")}`;
+    }
+
+    function stopTrackProgress() {
+        if (trackProgressTimer) {
+            clearInterval(trackProgressTimer);
+            trackProgressTimer = null;
+        }
+        trackProgressAnchor = null;
+        if (els.pTrackProgress) els.pTrackProgress.hidden = true;
+    }
+
+    function tickTrackProgress() {
+        if (!trackProgressAnchor || !els.pTrackProgress) return;
+        const { startedAtMs, durationMs } = trackProgressAnchor;
+        const elapsedMs = Math.min(durationMs, Math.max(0, Date.now() - startedAtMs));
+        const remainingMs = Math.max(0, durationMs - elapsedMs);
+        const pct = durationMs > 0 ? Math.min(100, (elapsedMs / durationMs) * 100) : 0;
+        if (els.pTrackProgressFill) els.pTrackProgressFill.style.width = `${pct.toFixed(2)}%`;
+        setText(els.pTrackElapsed, formatClockMs(elapsedMs));
+        setText(els.pTrackRemaining, `-${formatClockMs(remainingMs)}`);
+    }
+
+    function syncTrackProgress(state) {
+        if (!els.pTrackProgress) return;
+        const durationMs = Number(state.duration_ms || 0);
+        if (!state.revealed || durationMs <= 0) {
+            stopTrackProgress();
+            return;
+        }
+        if (!trackProgressAnchor || trackProgressAnchor.index !== state.index || trackProgressAnchor.durationMs !== durationMs) {
+            const elapsedMs = Math.max(0, Number(state.round_elapsed_s || 0) * 1000);
+            trackProgressAnchor = {
+                index: state.index,
+                startedAtMs: Date.now() - elapsedMs,
+                durationMs,
+            };
+            els.pTrackProgress.hidden = false;
+            tickTrackProgress();
+            if (trackProgressTimer) clearInterval(trackProgressTimer);
+            trackProgressTimer = setInterval(tickTrackProgress, 250);
+        }
+    }
 
     function clearRoundTransition() {
         if (roundTransitionTimer) {
             clearTimeout(roundTransitionTimer);
             roundTransitionTimer = null;
         }
+        if (roundSwipeTimer) {
+            clearTimeout(roundSwipeTimer);
+            roundSwipeTimer = null;
+        }
         roundTransitionUntil = 0;
+        els.playScreen?.classList.remove("deck-skip-out", "deck-skip-in");
     }
 
     function triggerRoundTransition() {
         clearRoundTransition();
         roundTransitionUntil = Date.now() + ROUND_TRANSITION_MS;
-        if (els.pRoundLoadingBar) {
-            els.pRoundLoadingBar.classList.remove("animate");
-            void els.pRoundLoadingBar.offsetWidth;
-            els.pRoundLoadingBar.classList.add("animate");
+
+        // Option 3: 3D Deck Swipe Off to the Left -> Rise from Deck Depth
+        if (els.playScreen) {
+            els.playScreen.classList.remove("deck-skip-out", "deck-skip-in");
+            void els.playScreen.offsetWidth;
+            els.playScreen.classList.add("deck-skip-out");
         }
+
+        roundSwipeTimer = setTimeout(() => {
+            roundSwipeTimer = null;
+            if (els.playScreen) {
+                els.playScreen.classList.remove("deck-skip-out");
+                void els.playScreen.offsetWidth;
+                els.playScreen.classList.add("deck-skip-in");
+            }
+            if (els.pRoundLoadingBar) {
+                els.pRoundLoadingBar.classList.remove("animate");
+                void els.pRoundLoadingBar.offsetWidth;
+                els.pRoundLoadingBar.classList.add("animate");
+            }
+        }, SKIP_SWIPE_OUT_MS);
+
         roundTransitionTimer = setTimeout(() => {
             roundTransitionTimer = null;
             roundTransitionUntil = 0;
-            if (lastState) renderPlayState(lastState);
+            els.playScreen?.classList.remove("deck-skip-in");
+            if (lastState) {
+                renderPlayState(lastState);
+                if (els.pGridsWrapper) {
+                    els.pGridsWrapper.classList.remove("deck-choices-in");
+                    void els.pGridsWrapper.offsetWidth;
+                    els.pGridsWrapper.classList.add("deck-choices-in");
+                }
+            }
         }, ROUND_TRANSITION_MS);
     }
 
@@ -126,17 +314,27 @@
         roomInput: document.getElementById("room-code-input"),
         seatPicker: document.getElementById("seat-picker"),
         seatList: document.getElementById("seat-list"),
+        roomNotFoundCta: document.getElementById("room-not-found-cta"),
         pIndex: document.getElementById("p-index"),
         pTotal: document.getElementById("p-total"),
         pRevealTimer: document.getElementById("p-reveal-timer"),
         pRevealSec: document.getElementById("p-reveal-sec"),
         pRevealBar: document.getElementById("p-reveal-bar"),
         pScore: document.getElementById("p-score"),
+        pRevealShowcase: document.getElementById("p-reveal-showcase"),
+        pShowcaseArt: document.getElementById("p-showcase-art"),
+        pShowcaseTitle: document.getElementById("p-showcase-title"),
+        pShowcaseArtist: document.getElementById("p-showcase-artist"),
+        pShowcaseOwner: document.getElementById("p-showcase-owner"),
         pTrackHeader: document.getElementById("p-track-header"),
         pAlbumArt: document.getElementById("p-album-art"),
         pSongTitle: document.getElementById("p-song-title"),
         pSongArtist: document.getElementById("p-song-artist"),
         pSongOwner: document.getElementById("p-song-owner"),
+        pTrackProgress: document.getElementById("p-track-progress"),
+        pTrackProgressFill: document.getElementById("p-track-progress-fill"),
+        pTrackElapsed: document.getElementById("p-track-elapsed"),
+        pTrackRemaining: document.getElementById("p-track-remaining"),
         pRoundLoading: document.getElementById("p-round-loading"),
         pRoundLoadingBar: document.getElementById("p-round-loading-bar"),
         pGridsWrapper: document.getElementById("p-grids-wrapper"),
@@ -187,6 +385,7 @@
     function clearError() {
         els.errorBanner.hidden = true;
         els.errorBanner.textContent = "";
+        if (els.roomNotFoundCta) els.roomNotFoundCta.hidden = true;
     }
 
     function setAmbientArt(imageUrl) {
@@ -392,6 +591,8 @@
     function leaveToJoinScreen() {
         stopPolling();
         clearRoundTransition();
+        clearRevealSequence();
+        stopTrackProgress();
         clearSession();
         playerToken = null;
         playerName = null;
@@ -417,7 +618,7 @@
         container.classList.toggle("odd-tail", count > 3 && count % 2 === 1);
     }
 
-    function renderLeaderboard(container, leaderboard) {
+    function renderLeaderboard(container, leaderboard, hideScores = false) {
         container.innerHTML = "";
         for (const [idx, entry] of leaderboard.entries()) {
             const rank = idx + 1;
@@ -427,14 +628,17 @@
             const left = document.createElement("span");
             left.className = "score-name lb-left";
 
-            const rankBadge = document.createElement("span");
-            rankBadge.className = `rank-badge rank-${rank <= 3 ? rank : "other"}`;
-            rankBadge.textContent = String(rank);
+            if (!hideScores) {
+                const rankBadge = document.createElement("span");
+                rankBadge.className = `rank-badge rank-${rank <= 3 ? rank : "other"}`;
+                rankBadge.textContent = String(rank);
+                left.append(rankBadge);
+            }
 
             const nameSpan = document.createElement("span");
             nameSpan.textContent = entry.player;
 
-            left.append(rankBadge, nameSpan);
+            left.append(nameSpan);
 
             const right = document.createElement("span");
             right.className = "score-right";
@@ -463,17 +667,19 @@
                 right.appendChild(iconsWrap);
             }
 
-            if (entry.round_points > 0) {
-                const delta = document.createElement("span");
-                delta.className = "score-delta";
-                delta.textContent = `+${formatNumber(entry.round_points)}`;
-                right.appendChild(delta);
-            }
+            if (!hideScores) {
+                if (entry.round_points > 0) {
+                    const delta = document.createElement("span");
+                    delta.className = "score-delta";
+                    delta.textContent = `+${formatNumber(entry.round_points)}`;
+                    right.appendChild(delta);
+                }
 
-            const total = document.createElement("span");
-            total.className = "score-val";
-            total.textContent = `${formatNumber(entry.score)} ${t("play.pts")}`;
-            right.appendChild(total);
+                const total = document.createElement("span");
+                total.className = "score-val";
+                total.textContent = `${formatNumber(entry.score)} ${t("play.pts")}`;
+                right.appendChild(total);
+            }
 
             row.append(left, right);
             container.appendChild(row);
@@ -680,14 +886,20 @@
 
     function renderSummaryChips(state, showSongChoice, showArtistChoice) {
         els.pSummaryChips.innerHTML = "";
+        const hideScores = Boolean(state.hide_scores);
+        let chipIdx = 0;
         const addChip = (icoName, label, isCorrect, pts, detail) => {
             const chip = document.createElement("span");
             chip.className = `summary-chip ${isCorrect ? "ok" : "miss"}`;
+            chip.style.setProperty("--chip-idx", String(chipIdx++));
+            const ptsHtml = hideScores
+                ? ""
+                : `<strong>${isCorrect ? `+${formatNumber(pts)}` : detail}</strong>`;
             chip.innerHTML =
                 icon(icoName) +
                 `<span>${label}</span>` +
                 icon(isCorrect ? "check" : "x") +
-                `<strong>${isCorrect ? `+${formatNumber(pts)}` : detail}</strong>`;
+                ptsHtml;
             els.pSummaryChips.appendChild(chip);
         };
 
@@ -749,6 +961,9 @@
             if (!res.ok) {
                 els.seatPicker.hidden = true;
                 showError(data.error || "Room not found.");
+                if (els.roomNotFoundCta && res.status === 404) {
+                    els.roomNotFoundCta.hidden = false;
+                }
                 return;
             }
 
@@ -869,6 +1084,8 @@
         }
         if (state.finished) {
             clearRoundTransition();
+            clearRevealSequence();
+            stopTrackProgress();
             if (pollIntervalMs !== 2500 || !pollTimer) {
                 startPolling(2500);
             }
@@ -914,12 +1131,17 @@
         showScreen("play");
         setText(els.pIndex, state.index);
         setText(els.pTotal, state.total);
-        const numericScore = Number(state.my_score || 0);
-        if (lastScoreValue !== null && numericScore > lastScoreValue) {
-            triggerScoreBump();
+        const hideScores = Boolean(state.hide_scores);
+        if (hideScores) {
+            setText(els.pScore, "???");
+        } else {
+            const numericScore = Number(state.my_score || 0);
+            if (lastScoreValue !== null && numericScore > lastScoreValue) {
+                triggerScoreBump();
+            }
+            lastScoreValue = numericScore;
+            setText(els.pScore, formatNumber(state.my_score));
         }
-        lastScoreValue = numericScore;
-        setText(els.pScore, formatNumber(state.my_score));
 
         const isNewRound = state.index !== lastRoundIndex;
         if (isNewRound) {
@@ -928,18 +1150,29 @@
             wasRoundRevealed = false;
             choicesExpandedAfterReveal = false;
             resetRenderCaches();
+            clearRevealSequence();
             els.pAlbumArt.classList.remove("art-revealed");
+            els.pTrackHeader.classList.remove("reveal-animate");
+            els.pRevealBanner.classList.remove("reveal-flash");
+            els.pLeaderboardBox.classList.remove("lb-reveal-in");
+            stopTrackProgress();
             els.lyricsModal.hidden = true;
             els.pLyricsBox.textContent = "";
             els.pLyricsBox.dataset.loadedIndex = "";
             const hasAnyVote = Boolean(
                 state.my_owner_vote || state.my_song_vote || state.my_artist_vote
             );
+            if (!state.revealed) {
+                seenUnrevealedRoundIndex = state.index;
+            }
             if (hadPreviousRound && !state.revealed && !hasAnyVote) {
                 triggerRoundTransition();
             } else {
                 clearRoundTransition();
             }
+        }
+        if (!state.revealed) {
+            seenUnrevealedRoundIndex = state.index;
         }
 
         // Reveal countdown
@@ -960,10 +1193,50 @@
         const justRevealed = Boolean(state.revealed && !wasRoundRevealed);
         if (state.revealed) {
             wasRoundRevealed = true;
+            if (justRevealed) {
+                const sawUnrevealed = seenUnrevealedRoundIndex === state.index;
+                if (sawUnrevealed) {
+                    startRevealFlipSequence(
+                        state,
+                        Boolean(state.has_song_choice),
+                        Boolean(state.has_artist_choice)
+                    );
+                } else {
+                    revealPhase = "done";
+                }
+            }
+        } else {
+            revealPhase = "idle";
         }
 
-        const hideSong = Boolean(state.guess_song && !state.revealed);
-        const showCompactHeader = Boolean(state.revealed || !state.guess_song);
+        const isChargingReveal = state.revealed && revealPhase === "charge";
+        const isShowcasePhase = state.revealed && (revealPhase === "showcase" || revealPhase === "flip2");
+        const isFinalRevealed = state.revealed && revealPhase === "done";
+
+        // Populate & toggle 1st-flip big square album showcase
+        if (els.pRevealShowcase) {
+            els.pRevealShowcase.hidden = !isShowcasePhase;
+            if (isShowcasePhase) {
+                const artSrc = state.image || PLACEHOLDER_ART;
+                if (els.pShowcaseArt && els.pShowcaseArt.src !== artSrc) {
+                    els.pShowcaseArt.src = artSrc;
+                }
+                setText(els.pShowcaseTitle, state.title || "");
+                setText(els.pShowcaseArtist, state.artist || "");
+                if (els.pShowcaseOwner) {
+                    if (state.owner) {
+                        setText(els.pShowcaseOwner, t("play.added_by", { owner: state.owner }));
+                        els.pShowcaseOwner.hidden = false;
+                    } else {
+                        els.pShowcaseOwner.hidden = true;
+                    }
+                }
+            }
+        }
+
+        const hideSong = Boolean(state.guess_song && (!state.revealed || isChargingReveal));
+        const showCompactHeader = Boolean(isFinalRevealed || !state.guess_song);
+        els.pTrackHeader.hidden = isShowcasePhase;
         els.pTrackHeader.classList.toggle("compact", showCompactHeader);
         els.pAlbumArt.hidden = hideSong;
         if (!hideSong) {
@@ -972,17 +1245,13 @@
                 lastAlbumArtSrc = artSrc;
                 els.pAlbumArt.src = artSrc;
             }
-            if (justRevealed) {
-                els.pAlbumArt.classList.remove("art-revealed");
-                void els.pAlbumArt.offsetWidth;
-                els.pAlbumArt.classList.add("art-revealed");
-            }
         }
-        setAmbientArt(state.revealed && state.image ? state.image : null);
+        setAmbientArt(state.revealed && !isChargingReveal && state.image ? state.image : null);
+        syncTrackProgress(isFinalRevealed ? state : { ...state, revealed: false });
 
         setText(els.pSongTitle, hideSong ? "???" : state.title);
         setText(els.pSongArtist, hideSong ? t("host.guess_song_prompt") : state.artist);
-        if (state.revealed && state.owner) {
+        if (isFinalRevealed && state.owner) {
             setText(els.pSongOwner, t("play.added_by", { owner: state.owner }));
             els.pSongOwner.hidden = false;
         } else {
@@ -1102,15 +1371,18 @@
             els.pRoundLoading.hidden = !inTransitionGuard;
         }
 
-        // Collapse grids during transition guard or after reveal so score + leaderboard fit on 1 screen!
-        els.pGridsWrapper.hidden = inTransitionGuard || (state.revealed && !choicesExpandedAfterReveal);
+        // Collapse grids during transition guard, reveal flip phases, or after reveal!
+        els.pGridsWrapper.hidden =
+            inTransitionGuard ||
+            isShowcasePhase ||
+            (isFinalRevealed && !choicesExpandedAfterReveal);
 
         const allMyDone =
             (!state.guess_owner || hasOwnerVote) &&
             (!showSongChoice || hasSongVote) &&
             (!showArtistChoice || hasArtistVote);
 
-        if (!state.revealed && !inTransitionGuard) {
+        if ((!state.revealed || isChargingReveal) && !inTransitionGuard) {
             els.pVoteStatus.textContent = allMyDone
                 ? t("play.all_locked", { v: state.votes_count, j: state.joined_count })
                 : t("play.waiting_votes", { v: state.votes_count, j: state.joined_count });
@@ -1119,11 +1391,11 @@
             els.pVoteStatus.hidden = true;
         }
 
-        // Sticky bottom action bar (Vote Skip + Lyrics): only after reveal
-        els.pBottomBar.hidden = !state.revealed;
-        document.body.classList.toggle("has-bottom-bar", Boolean(state.revealed));
+        // Sticky bottom action bar (Vote Skip + Lyrics): only after 2nd reveal flip finishes
+        els.pBottomBar.hidden = !isFinalRevealed;
+        document.body.classList.toggle("has-bottom-bar", Boolean(isFinalRevealed));
 
-        if (els.btnVoteSkip && els.btnVoteSkipLabel && state.revealed) {
+        if (els.btnVoteSkip && els.btnVoteSkipLabel && isFinalRevealed) {
             const skipVotes = state.skip_votes || 0;
             const skipNeeded = state.skip_needed || 1;
             const votedSkip = Boolean(state.my_skip_vote);
@@ -1133,44 +1405,46 @@
                 : t("play.vote_skip", { v: skipVotes, n: skipNeeded });
         }
 
-        if (els.btnLikeTrack && state.revealed) {
-            els.btnLikeTrack.hidden = !state.uri;
-            if (state.uri) {
+        if (els.btnLikeTrack) {
+            const showLike = Boolean(isFinalRevealed && state.uri);
+            els.btnLikeTrack.hidden = !showLike;
+            if (showLike) {
                 syncLikeButtonState(els.btnLikeTrack, state.uri);
             }
         }
 
-        // Reveal banner + summary chips + leaderboard
-        if (state.revealed) {
+        // Reveal banner + summary chips + leaderboard (only after 2nd flip)
+        if (isFinalRevealed) {
             els.pRevealBanner.hidden = false;
             const earned = state.my_points_earned || 0;
+            const gotAnyRight = Boolean(state.my_correct);
             let bannerClass = "reveal-banner wrong";
-            let headlineText = t("play.no_points");
-            if (earned > 0) {
+            let headlineText = hideScores ? t("play.final_stretch_miss") : t("play.no_points");
+            if (hideScores) {
+                if (gotAnyRight) {
+                    bannerClass = "reveal-banner correct";
+                    headlineText = t("play.final_stretch_hit");
+                } else if (!hasOwnerVote && !hasSongVote && !hasArtistVote) {
+                    bannerClass = "reveal-banner neutral";
+                    headlineText = t("play.final_stretch_results");
+                }
+            } else if (earned > 0) {
                 bannerClass = "reveal-banner correct";
                 headlineText = `+${formatNumber(earned)} ${t("play.pts")}!`;
             } else if (!hasOwnerVote && !hasSongVote && !hasArtistVote) {
                 bannerClass = "reveal-banner neutral";
                 headlineText = t("play.round_revealed");
             }
-            if (els.pRevealBanner.className !== bannerClass) {
-                els.pRevealBanner.className = bannerClass;
+            if (!els.pRevealBanner.classList.contains(bannerClass.split(" ")[1])) {
+                els.pRevealBanner.className = `${bannerClass} reveal-flash`;
             }
-            setText(els.pRevealHeadline, headlineText);
-
-            if (justRevealed && earned > 0 && roundConfettiIndex !== state.index && window.SRConfetti) {
-                const perfect =
-                    (!showSongChoice || state.my_song_correct) &&
-                    (!showArtistChoice || state.my_artist_correct) &&
-                    (!state.guess_owner || state.my_owner_correct);
-                if (perfect) {
-                    roundConfettiIndex = state.index;
-                    window.SRConfetti.launch({ count: 34, durationMs: 1800, originY: 0.35 });
-                }
+            if (!scoreCounterRaf) {
+                setText(els.pRevealHeadline, headlineText);
             }
 
             const summaryKey = JSON.stringify([
                 state.index,
+                hideScores,
                 showSongChoice,
                 showArtistChoice,
                 state.guess_owner,
@@ -1192,10 +1466,14 @@
                 : t("play.show_choices");
 
             els.pLeaderboardBox.hidden = false;
-            const lbKey = JSON.stringify(state.leaderboard || []);
+            const lbTitle = els.pLeaderboardBox.querySelector("h3");
+            if (lbTitle) {
+                setText(lbTitle, hideScores ? t("play.final_stretch_results") : t("play.leaderboard"));
+            }
+            const lbKey = JSON.stringify([hideScores, state.leaderboard || []]);
             if (lbKey !== lastLeaderboardKey) {
                 lastLeaderboardKey = lbKey;
-                renderLeaderboard(els.pLeaderboard, state.leaderboard || []);
+                renderLeaderboard(els.pLeaderboard, state.leaderboard || [], hideScores);
             }
         } else {
             els.pRevealBanner.hidden = true;
@@ -1214,6 +1492,9 @@
             if (!res.ok) {
                 leaveToJoinScreen();
                 showError(data.error || "Session ended. Please rejoin.");
+                if (els.roomNotFoundCta && res.status === 404) {
+                    els.roomNotFoundCta.hidden = false;
+                }
                 return;
             }
             renderPlayState(data);

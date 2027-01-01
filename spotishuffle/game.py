@@ -628,6 +628,11 @@ class GameManager:
                 return self._songs[next_idx].uri
             return None
 
+    def _is_final_stretch_locked(self) -> bool:
+        """Return True on the last 3 rounds (for games > 3 tracks) to hide scores & rankings."""
+        total = len(self._songs)
+        return total > 3 and 0 <= self._current_index < total and (total - self._current_index) <= 3
+
     def get_current_payload(self) -> dict[str, Any]:
         with self._lock:
             self._check_auto_reveal_locked()
@@ -655,6 +660,7 @@ class GameManager:
                 "finished": False,
                 "game_id": self._game_id,
                 "room_code": self._room_code,
+                "hide_scores": self._is_final_stretch_locked(),
                 "guess_owner": self._guess_owner,
                 "guess_song": self._guess_song,
                 "title": None if hide_song else song.title,
@@ -1335,6 +1341,7 @@ class GameManager:
                 "game_id": self._game_id,
                 "current_index": self._current_index,
                 "finished": finished,
+                "hide_scores": self._is_final_stretch_locked(),
                 "guess_owner": self._guess_owner,
                 "guess_song": self._guess_song,
                 "joined_players": list(self._joined_by_player.keys()),
@@ -1387,6 +1394,7 @@ class GameManager:
             if not voter:
                 return None, "Session not found. Please rejoin the room."
 
+            hide_scores = self._is_final_stretch_locked()
             sorted_scores = sorted(
                 self._scores.items(), key=lambda kv: kv[1], reverse=True
             )
@@ -1396,17 +1404,36 @@ class GameManager:
                 if (self._round_revealed and self._songs and self._current_index < len(self._songs))
                 else {}
             )
-            leaderboard = [
-                {
-                    "player": name,
-                    "score": pts,
-                    "round_points": round_pts.get(name, 0),
-                    **round_outcomes.get(name, {}),
-                }
-                for name, pts in sorted_scores
-            ]
+            if hide_scores:
+                leaderboard = [
+                    {
+                        "player": name,
+                        "score": None,
+                        "round_points": 0,
+                        **round_outcomes.get(name, {}),
+                    }
+                    for name in sorted(self._scores.keys(), key=str.lower)
+                ]
+            else:
+                leaderboard = [
+                    {
+                        "player": name,
+                        "score": pts,
+                        "round_points": round_pts.get(name, 0),
+                        **round_outcomes.get(name, {}),
+                    }
+                    for name, pts in sorted_scores
+                ]
 
             if not self._songs or self._current_index >= len(self._songs):
+                final_leaderboard = [
+                    {
+                        "player": name,
+                        "score": pts,
+                        "round_points": 0,
+                    }
+                    for name, pts in sorted_scores
+                ]
                 return {
                     "finished": True,
                     "game_id": self._game_id,
@@ -1414,7 +1441,7 @@ class GameManager:
                     "me": voter,
                     "my_score": self._scores.get(voter, 0),
                     "can_replay": bool(self._raw_songs),
-                    "leaderboard": leaderboard,
+                    "leaderboard": final_leaderboard,
                     "stats": self._compute_game_stats_locked(),
                     "tracklist": self._build_played_tracklist_locked(),
                 }, None
@@ -1430,7 +1457,8 @@ class GameManager:
                 "game_id": self._game_id,
                 "room_code": self._room_code,
                 "me": voter,
-                "my_score": self._scores.get(voter, 0),
+                "my_score": None if hide_scores else self._scores.get(voter, 0),
+                "hide_scores": hide_scores,
                 "index": self._current_index + 1,
                 "total": len(self._songs),
                 "guess_owner": self._guess_owner,
@@ -1466,19 +1494,23 @@ class GameManager:
                 payload["owner"] = song.player
                 payload["owners"] = list(song.owners)
                 payload["uri"] = song.uri
+                payload["duration_ms"] = song.duration_ms
+                payload["round_elapsed_s"] = round(
+                    max(0.0, self._clock() - self._round_started_at), 2
+                )
                 payload["expected_song_option"] = (
                     format_song_combined(song)
                     if self._song_mode == "both_combined"
                     else song.title
                 )
                 payload["my_owner_correct"] = bool(my_owner and my_owner["correct"])
-                payload["my_owner_points"] = owner_pts
+                payload["my_owner_points"] = None if hide_scores else owner_pts
                 payload["my_song_correct"] = bool(my_song and my_song["correct"])
-                payload["my_song_points"] = song_pts
+                payload["my_song_points"] = None if hide_scores else song_pts
                 payload["my_artist_correct"] = bool(my_artist and my_artist["correct"])
-                payload["my_artist_points"] = artist_pts
-                payload["my_points_earned"] = owner_pts + song_pts + artist_pts
+                payload["my_artist_points"] = None if hide_scores else artist_pts
+                payload["my_points_earned"] = None if hide_scores else (owner_pts + song_pts + artist_pts)
                 payload["my_correct"] = (owner_pts + song_pts + artist_pts) > 0
-                payload["round_results"] = self._format_round_results_locked()
+                payload["round_results"] = [] if hide_scores else self._format_round_results_locked()
 
             return payload, None
