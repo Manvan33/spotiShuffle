@@ -225,12 +225,14 @@ class PlaybackSupervisor:
         self,
         game: GameManager,
         spotify: SpotifyService,
-        start_playback_fn: Callable[[], str],
+        start_playback_fn: Callable[..., str],
         *,
         clock: Callable[[], float] | None = None,
         poll_interval: float = 1.0,
         spotify_poll_interval: float = 0.0,
         room_registry: RoomRegistry | None = None,
+        get_room_token_fn: Callable[[GameManager], tuple[bool, dict[str, Any] | None]] | None = None,
+        on_evict_fn: Callable[[], None] | None = None,
     ) -> None:
         self._game = game
         self._spotify = spotify
@@ -239,17 +241,19 @@ class PlaybackSupervisor:
         self._poll_interval = max(0.25, float(poll_interval))
         self._spotify_poll_interval = max(0.0, float(spotify_poll_interval))
         self._room_registry = room_registry
+        self._get_room_token_fn = get_room_token_fn
+        self._on_evict_fn = on_evict_fn
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._transition_grace_until: float = 0.0
-        self._near_end_index: int | None = None
+        self._transition_grace_until: dict[int, float] = {}
+        self._near_end_index: dict[int, int | None] = {}
         self._last_evict_ts: float = 0.0
 
-        self._cached_playback: dict[str, Any] | None = None
-        self._cache_ts: float = 0.0
-        self._cache_error: str | None = None
+        self._cached_playback: dict[int, dict[str, Any] | None] = {}
+        self._cache_ts: dict[int, float] = {}
+        self._cache_error: dict[int, str | None] = {}
 
     def start(self) -> None:
         with self._lock:
@@ -266,23 +270,36 @@ class PlaybackSupervisor:
     def stop(self) -> None:
         self._stop_event.set()
 
-    def note_transition(self, grace_seconds: float = 3.5) -> None:
+    def note_transition(
+        self, target_gm: GameManager | None = None, grace_seconds: float = 3.5
+    ) -> None:
         """Suppress auto-advance briefly while Spotify Connect settles on a new track."""
+        rid = id(target_gm or self._game)
         with self._lock:
-            self._transition_grace_until = max(
-                self._transition_grace_until, self._clock() + grace_seconds
+            self._transition_grace_until[rid] = max(
+                self._transition_grace_until.get(rid, 0.0), self._clock() + grace_seconds
             )
-            self._near_end_index = None
-            self._cache_ts = 0.0
+            self._near_end_index[rid] = None
+            self._cache_ts[rid] = 0.0
 
     def get_cached_playback(
-        self, max_age: float = 1.5
+        self, target_gm: GameManager | None = None, max_age: float = 1.5
     ) -> tuple[bool, dict[str, Any] | None, str | None]:
         """Return (hit, playback, error) if the background loop fetched recently."""
+        rid = id(target_gm or self._game)
         with self._lock:
-            if self._cache_ts > 0 and (self._clock() - self._cache_ts) <= max_age:
-                return True, self._cached_playback, self._cache_error
+            ts = self._cache_ts.get(rid, 0.0)
+            if ts > 0 and (self._clock() - ts) <= max_age:
+                return True, self._cached_playback.get(rid), self._cache_error.get(rid)
             return False, None, None
+
+    def _clear_room_cache(self, rid: int) -> None:
+        with self._lock:
+            self._cached_playback.pop(rid, None)
+            self._cache_ts.pop(rid, None)
+            self._cache_error.pop(rid, None)
+            self._near_end_index.pop(rid, None)
+            self._transition_grace_until.pop(rid, None)
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -292,36 +309,28 @@ class PlaybackSupervisor:
                 logger.debug("PlaybackSupervisor tick error: %s", exc)
             self._stop_event.wait(self._poll_interval)
 
-    def tick(self) -> str:
-        """Run one server-side game & playback synchronization step."""
-        now = self._clock()
-
-        # 1. Server-side auto-reveal across ALL active rooms (pure in-memory, 0 Spotify calls)
-        if self._room_registry is not None:
-            for room_game in self._room_registry.all_games():
-                if room_game.is_active_round:
-                    room_game.check_auto_reveal()
-            if (now - self._last_evict_ts) > 300.0:
-                self._last_evict_ts = now
-                self._room_registry.evict_idle()
-
-        if not self._game.is_active_round:
-            with self._lock:
-                self._cached_playback = None
-                self._cache_ts = 0.0
-                self._cache_error = None
-                self._near_end_index = None
+    def _tick_room_playback(self, room_game: GameManager, now: float) -> str:
+        rid = id(room_game)
+        if not room_game.is_active_round:
+            self._clear_room_cache(rid)
             return "idle"
 
-        # Ensure primary game auto-reveal runs even without a registry
-        self._game.check_auto_reveal()
+        if self._get_room_token_fn is not None:
+            has_auth, token_info = self._get_room_token_fn(room_game)
+            if not has_auth:
+                return "no_auth"
+        else:
+            if room_game is not self._game:
+                return "no_auth"
+            token_info = None
 
-        # 2. Adaptive Spotify playback polling: ~6s mid-track, ~1.5s near track end (-80% API calls)
+        # Adaptive Spotify playback polling: ~6s mid-track, ~1.5s near track end (-80% API calls)
         if self._spotify_poll_interval > 0:
             with self._lock:
-                age = now - self._cache_ts if self._cache_ts > 0 else 9999.0
-                cached = self._cached_playback
-                near_end = self._near_end_index == self._game.current_index
+                ts = self._cache_ts.get(rid, 0.0)
+                age = now - ts if ts > 0 else 9999.0
+                cached = self._cached_playback.get(rid)
+                near_end = self._near_end_index.get(rid) == room_game.current_index
             needed_interval = self._spotify_poll_interval
             if near_end:
                 needed_interval = min(needed_interval, 1.5)
@@ -335,15 +344,19 @@ class PlaybackSupervisor:
                 return "cached"
 
         try:
-            playback = self._spotify.current_playback()
+            playback = (
+                self._spotify.current_playback(token_info=token_info)
+                if token_info is not None
+                else self._spotify.current_playback()
+            )
             with self._lock:
-                self._cached_playback = playback
-                self._cache_ts = self._clock()
-                self._cache_error = None
+                self._cached_playback[rid] = playback
+                self._cache_ts[rid] = self._clock()
+                self._cache_error[rid] = None
         except Exception as exc:
             with self._lock:
-                self._cache_error = str(exc)
-                self._cache_ts = self._clock()
+                self._cache_error[rid] = str(exc)
+                self._cache_ts[rid] = self._clock()
             logger.debug("Supervisor playback poll failed: %s", exc)
             return "poll_error"
 
@@ -351,16 +364,16 @@ class PlaybackSupervisor:
             return "no_playback"
 
         with self._lock:
-            in_grace = self._clock() < self._transition_grace_until
+            in_grace = self._clock() < self._transition_grace_until.get(rid, 0.0)
         if in_grace:
             return "grace"
 
-        song = self._game.get_current_song()
+        song = room_game.get_current_song()
         if song is None:
             return "idle"
 
-        internal_idx = self._game.current_index
-        next_uri = self._game.get_next_song_uri()
+        internal_idx = room_game.current_index
+        next_uri = room_game.get_next_song_uri()
         item = playback.get("item") or {}
         current_uri = item.get("uri")
         is_playing = bool(playback.get("is_playing"))
@@ -369,39 +382,77 @@ class PlaybackSupervisor:
 
         if current_uri == song.uri and duration_ms > 0 and progress_ms >= max(0, duration_ms - 6000):
             with self._lock:
-                self._near_end_index = internal_idx
+                self._near_end_index[rid] = internal_idx
 
         # Case A: Spotify naturally transitioned to the queued next track
         if next_uri and current_uri == next_uri:
-            self._game.advance(expected_index=internal_idx)
-            self.note_transition()
+            room_game.advance(expected_index=internal_idx)
+            self.note_transition(room_game)
             try:
-                self._start_playback_fn()
+                self._start_playback_fn(room_game)
             except Exception as exc:
                 logger.debug("Supervisor queue-next after natural advance failed: %s", exc)
             return "advanced_next_uri"
 
         # Case B: User skipped on Spotify to another track in the game queue
-        playing_index = self._game.find_playing_index(current_uri)
+        playing_index = room_game.find_playing_index(current_uri)
         if playing_index != -1 and playing_index != internal_idx:
-            self._game.jump_to(playing_index)
-            self.note_transition()
+            room_game.jump_to(playing_index)
+            self.note_transition(room_game)
             return "jumped"
 
         # Case C: Track ended and stopped on Spotify (e.g. last song or device didn't auto-play next)
         with self._lock:
-            was_near_end = self._near_end_index == internal_idx
+            was_near_end = self._near_end_index.get(rid) == internal_idx
         if current_uri == song.uri and not is_playing and progress_ms == 0 and was_near_end:
-            self._game.advance(expected_index=internal_idx)
-            self.note_transition()
-            if self._game.get_current_song() is not None:
+            room_game.advance(expected_index=internal_idx)
+            self.note_transition(room_game)
+            if room_game.get_current_song() is not None:
                 try:
-                    self._start_playback_fn()
+                    self._start_playback_fn(room_game)
                 except Exception as exc:
                     logger.debug("Supervisor start-next after track end failed: %s", exc)
             return "advanced_track_ended"
 
         return "ok"
+
+    def tick(self) -> str:
+        """Run one server-side game & playback synchronization step."""
+        now = self._clock()
+
+        games = (
+            self._room_registry.all_games()
+            if self._room_registry is not None
+            else [self._game]
+        )
+
+        # 1. Server-side auto-reveal across ALL active rooms (pure in-memory, 0 Spotify calls)
+        for room_game in games:
+            if room_game.is_active_round:
+                room_game.check_auto_reveal()
+
+        if self._room_registry is not None and (now - self._last_evict_ts) > 300.0:
+            self._last_evict_ts = now
+            self._room_registry.evict_idle()
+            if self._on_evict_fn is not None:
+                self._on_evict_fn()
+            active_ids = {id(g) for g in self._room_registry.all_games()}
+            with self._lock:
+                for stale_id in list(self._cache_ts.keys()):
+                    if stale_id not in active_ids:
+                        self._cached_playback.pop(stale_id, None)
+                        self._cache_ts.pop(stale_id, None)
+                        self._cache_error.pop(stale_id, None)
+                        self._near_end_index.pop(stale_id, None)
+                        self._transition_grace_until.pop(stale_id, None)
+
+        # 2. Poll Spotify playback per active room with its own isolated host token
+        primary_result = "idle"
+        for room_game in games:
+            res = self._tick_room_playback(room_game, now)
+            if room_game is self._game:
+                primary_result = res
+        return primary_result
 
 
 def create_app(
@@ -459,16 +510,18 @@ def create_app(
 
     setup_lock = threading.Lock()
     oauth_lock = threading.Lock()
-    pending_host_oauth: dict[str, Any] = {
-        "state": None,
-        "event": None,
-        "error": None,
-        "redirect_to": None,
-    }
+    claimed_default_session: dict[str, str | None] = {"id": None}
+    pending_host_oauth: dict[str, dict[str, Any]] = {}
+    host_oauth_tokens: dict[str, dict[str, Any]] = {}
+    room_host_oauth: dict[int, str] = {}
     player_oauth_tokens: dict[str, dict[str, Any]] = {}
     lyrics_cache: OrderedDict[str, str | None] = OrderedDict()
     MAX_LYRICS_CACHE = 500
     TOKEN_TTL_SECONDS = 6 * 3600
+    HOST_TOKEN_TTL_SECONDS = 24 * 3600
+
+    def _is_web_host_oauth() -> bool:
+        return callable(getattr(sp, "uses_web_oauth", None)) and (sp.uses_web_oauth() is True)
 
     def _clear_host_cache() -> None:
         clear_fn = getattr(sp, "clear_cached_token", None)
@@ -481,6 +534,99 @@ def create_app(
         if cfg.player_redirect_uri:
             return cfg.player_redirect_uri
         return f"{request.host_url.rstrip('/')}/auth/spotify/callback"
+
+    def _get_host_redirect_uri() -> str:
+        if cfg.spotify_redirect_uri and _is_web_host_oauth():
+            return cfg.spotify_redirect_uri
+        return f"{request.host_url.rstrip('/')}/auth/spotify/callback"
+
+    def _get_fresh_host_token(host_oauth_id: str | None) -> dict[str, Any] | None:
+        if not host_oauth_id:
+            return None
+        with oauth_lock:
+            record = host_oauth_tokens.get(host_oauth_id)
+            if not record:
+                return None
+            token_info = dict(record["token_info"])
+            redirect_uri = record["redirect_uri"]
+
+        expires_at = int(token_info.get("expires_at") or 0)
+        if expires_at and expires_at - int(time.time()) < 60 and token_info.get("refresh_token"):
+            try:
+                oauth = sp.create_host_oauth(redirect_uri=redirect_uri)
+                refreshed = oauth.refresh_access_token(token_info["refresh_token"])
+                if refreshed:
+                    token_info = refreshed
+                    with oauth_lock:
+                        if host_oauth_id in host_oauth_tokens:
+                            host_oauth_tokens[host_oauth_id]["token_info"] = token_info
+                            host_oauth_tokens[host_oauth_id]["updated_at"] = time.time()
+            except Exception as exc:
+                logger.warning("Failed to refresh host Spotify token: %s", exc)
+                if "invalid_grant" in str(exc):
+                    with oauth_lock:
+                        host_oauth_tokens.pop(host_oauth_id, None)
+                return None
+        return token_info
+
+    def _get_session_host_token() -> tuple[dict[str, Any] | None, str | None]:
+        host_oauth_id = session.get("host_spotify_oauth_id")
+        if not host_oauth_id:
+            return None, None
+        token_info = _get_fresh_host_token(host_oauth_id)
+        if token_info is None:
+            session.pop("host_spotify_oauth_id", None)
+            return None, None
+        return token_info, host_oauth_id
+
+    def _bind_room_host_token(target_gm: GameManager, host_oauth_id: str | None) -> None:
+        if not host_oauth_id:
+            return
+        with oauth_lock:
+            room_host_oauth[id(target_gm)] = host_oauth_id
+
+    def _get_room_host_token(
+        target_gm: GameManager, *, allow_session: bool = False
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Return (has_auth, token_info) for a room.
+
+        In web OAuth mode, NEVER falls back to the global .cache file so one host can
+        never access another user's Spotify account or playback devices.
+        """
+        with oauth_lock:
+            bound_id = room_host_oauth.get(id(target_gm))
+        if bound_id:
+            token_info = _get_fresh_host_token(bound_id)
+            if token_info is not None:
+                return True, token_info
+
+        if allow_session:
+            sess_token, sess_id = _get_session_host_token()
+            if sess_token is not None:
+                _bind_room_host_token(target_gm, sess_id)
+                return True, sess_token
+
+        if _is_web_host_oauth():
+            return False, None
+
+        return (target_gm is gm), None
+
+    def _cleanup_stale_host_tokens() -> None:
+        active_room_ids = {id(g) for g in room_registry.all_games()}
+        now_ts = time.time()
+        with oauth_lock:
+            for rid in list(room_host_oauth.keys()):
+                if rid not in active_room_ids:
+                    room_host_oauth.pop(rid, None)
+            referenced_ids = set(room_host_oauth.values())
+            for hid, rec in list(host_oauth_tokens.items()):
+                if hid not in referenced_ids and (
+                    now_ts - float(rec.get("updated_at") or 0)
+                ) > HOST_TOKEN_TTL_SECONDS:
+                    host_oauth_tokens.pop(hid, None)
+            for st, rec in list(pending_host_oauth.items()):
+                if (now_ts - float(rec.get("created_at") or 0)) > 900.0:
+                    pending_host_oauth.pop(st, None)
 
     def _get_fresh_player_token(oauth_id: str | None) -> tuple[dict[str, Any] | None, str | None]:
         if not oauth_id:
@@ -541,29 +687,37 @@ def create_app(
         song_mode: str = "both_separate",
         songs_per_player: int | None = DEFAULT_SONGS_PER_PLAYER,
         preserve_lobby: bool = True,
+        host_oauth_id: str | None = None,
+        host_redirect_uri: str | None = None,
     ) -> None:
         total = len(player_sources)
         all_songs: list[Song] = []
         failed_players: list[str] = []
         players_map: dict[str, str] = {}
 
-        if not sp.has_cached_token():
-            is_web_oauth = callable(getattr(sp, "uses_web_oauth", None)) and (
-                sp.uses_web_oauth() is True
-            )
-            if is_web_oauth:
+        is_web_oauth = _is_web_host_oauth()
+        host_token_info: dict[str, Any] | None = (
+            _get_fresh_host_token(host_oauth_id) if host_oauth_id else None
+        )
+
+        if is_web_oauth:
+            if host_token_info is None:
                 host_state = f"host_{secrets.token_urlsafe(16)}"
                 ev = threading.Event()
+                redirect_uri = host_redirect_uri or cfg.spotify_redirect_uri
+                pending_entry: dict[str, Any] = {
+                    "event": ev,
+                    "error": None,
+                    "redirect_to": None,
+                    "redirect_uri": redirect_uri,
+                    "room_id": id(target_gm),
+                    "host_oauth_id": None,
+                    "created_at": time.time(),
+                }
                 with oauth_lock:
-                    pending_host_oauth.update(
-                        {
-                            "state": host_state,
-                            "event": ev,
-                            "error": None,
-                            "redirect_to": None,
-                        }
-                    )
-                auth_url = sp.get_authorize_url(state=host_state)
+                    pending_host_oauth[host_state] = pending_entry
+                oauth = sp.create_host_oauth(redirect_uri=redirect_uri, state=host_state)
+                auth_url = oauth.get_authorize_url()
                 _set_setup_state(
                     target_gm,
                     status="auth",
@@ -574,11 +728,11 @@ def create_app(
                 )
                 completed = ev.wait(timeout=300)
                 with oauth_lock:
-                    err = pending_host_oauth.get("error")
-                    if pending_host_oauth.get("event") is ev:
-                        pending_host_oauth["state"] = None
-                        pending_host_oauth["event"] = None
-                if not completed or err or not sp.has_cached_token():
+                    pending_host_oauth.pop(host_state, None)
+                    err = pending_entry.get("error")
+                    new_host_id = pending_entry.get("host_oauth_id")
+                host_token_info = _get_fresh_host_token(new_host_id) if new_host_id else None
+                if not completed or err or host_token_info is None:
                     _set_setup_state(
                         target_gm,
                         status="error",
@@ -589,34 +743,36 @@ def create_app(
                         error=err or "Spotify authentication timed out. Please try again.",
                     )
                     return
+                host_oauth_id = new_host_id
+                _bind_room_host_token(target_gm, host_oauth_id)
                 _set_setup_state(target_gm, auth_url=None)
-            else:
-                auth_url = sp.get_authorize_url()
+        elif not sp.has_cached_token():
+            auth_url = sp.get_authorize_url()
+            _set_setup_state(
+                target_gm,
+                status="auth",
+                step="Waiting for Spotify login...",
+                detail="Click the button below to authorize Spotify in your browser.",
+                percent=5,
+                auth_url=auth_url,
+            )
+            try:
+                sp.ensure_authenticated()
+            except SpotifyOauthError as exc:
+                logger.warning("Spotify OAuth error: %s", exc)
+                if "invalid_grant" in str(exc):
+                    _clear_host_cache()
                 _set_setup_state(
                     target_gm,
-                    status="auth",
-                    step="Waiting for Spotify login...",
-                    detail="Click the button below to authorize Spotify in your browser.",
-                    percent=5,
-                    auth_url=auth_url,
+                    status="error",
+                    step="Spotify authentication failed",
+                    detail="",
+                    percent=0,
+                    auth_url=None,
+                    error="Spotify authentication failed. Please try again.",
                 )
-                try:
-                    sp.ensure_authenticated()
-                except SpotifyOauthError as exc:
-                    logger.warning("Spotify OAuth error: %s", exc)
-                    if "invalid_grant" in str(exc):
-                        _clear_host_cache()
-                    _set_setup_state(
-                        target_gm,
-                        status="error",
-                        step="Spotify authentication failed",
-                        detail="",
-                        percent=0,
-                        auth_url=None,
-                        error="Spotify authentication failed. Please try again.",
-                    )
-                    return
-                _set_setup_state(target_gm, auth_url=None)
+                return
+            _set_setup_state(target_gm, auth_url=None)
 
         for idx, entry in enumerate(player_sources, start=1):
             player = entry["name"]
@@ -647,15 +803,23 @@ def create_app(
                     tracks_loaded=running_total,
                 )
 
+            effective_token = token_info if token_info is not None else host_token_info
             try:
-                if source_type == "playlist_url" and not token_info:
+                if source_type == "playlist_url" and effective_token is None:
                     playlist_songs = sp.fetch_playlist_songs(player, source_value, on_progress=_on_page)
+                elif source_type == "playlist_url":
+                    playlist_songs = sp.fetch_playlist_songs(
+                        player,
+                        source_value,
+                        on_progress=_on_page,
+                        token_info=effective_token,
+                    )
                 else:
                     playlist_songs = sp.fetch_user_source_songs(
                         player,
                         source_type,
                         source_value,
-                        token_info=token_info,
+                        token_info=effective_token,
                         on_progress=_on_page,
                     )
                 if not playlist_songs:
@@ -664,7 +828,7 @@ def create_app(
                     all_songs.extend(playlist_songs)
             except SpotifyOauthError as exc:
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
-                if not token_info and "invalid_grant" in str(exc):
+                if not token_info and not is_web_oauth and "invalid_grant" in str(exc):
                     _clear_host_cache()
                 _set_setup_state(
                     target_gm,
@@ -724,8 +888,11 @@ def create_app(
             preserve_lobby=preserve_lobby,
         )
         room_registry.register(target_gm)
-        if target_gm is gm:
-            supervisor.note_transition()
+        if host_oauth_id:
+            _bind_room_host_token(target_gm, host_oauth_id)
+        has_playback_auth, _ = _get_room_host_token(target_gm)
+        if has_playback_auth and (target_gm is gm or is_web_oauth):
+            supervisor.note_transition(target_gm)
             try:
                 _start_current_song_playback(target_gm)
             except Exception as exc:
@@ -755,15 +922,20 @@ def create_app(
     def host_setup():
         saved_players = store.load()
         force_new = request.args.get("new", "").lower() in {"1", "true", "yes"}
+        host_session_id = session.get("host_session_id")
+        if not host_session_id:
+            host_session_id = secrets.token_urlsafe(16)
+            session["host_session_id"] = host_session_id
         session_code = session.get("host_room_code")
         if force_new:
             target_gm = room_registry.create_room()
         elif session_code and room_registry.get_by_code(session_code) is not None:
             target_gm = room_registry.get_by_code(session_code)  # type: ignore[assignment]
-        elif gm.game_started and session_code != gm.room_code:
-            target_gm = room_registry.create_room()
-        else:
+        elif claimed_default_session["id"] in {None, host_session_id} and not gm.game_started:
+            claimed_default_session["id"] = host_session_id
             target_gm = gm
+        else:
+            target_gm = room_registry.create_room()
         room_code = target_gm.ensure_lobby()
         room_registry.register(target_gm)
         session["host_room_code"] = room_code
@@ -800,6 +972,11 @@ def create_app(
             flash("Please add at least one player with a valid Spotify playlist link.", "error")
             return redirect(url_for("host_setup"))
 
+        host_token, host_oauth_id = _get_session_host_token()
+        if _is_web_host_oauth() and host_token is None:
+            flash("Please connect your Spotify account before starting a game.", "error")
+            return redirect(url_for("host_setup"))
+
         store.save(players)
 
         all_songs: list[Song] = []
@@ -808,7 +985,11 @@ def create_app(
 
         for player, link in players.items():
             try:
-                playlist_songs = sp.fetch_playlist_songs(player, link)
+                playlist_songs = (
+                    sp.fetch_playlist_songs(player, link, token_info=host_token)
+                    if host_token is not None
+                    else sp.fetch_playlist_songs(player, link)
+                )
                 if not playlist_songs:
                     failed_players.append(f"{player} (no playable tracks)")
                 else:
@@ -816,7 +997,7 @@ def create_app(
             except SpotifyOauthError as exc:
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
                 auth_error = True
-                if "invalid_grant" in str(exc):
+                if not _is_web_host_oauth() and "invalid_grant" in str(exc):
                     _clear_host_cache()
                 break
             except SpotifyException as exc:
@@ -933,6 +1114,10 @@ def create_app(
 
         if manual_players:
             store.save(manual_players)
+        _, current_host_oauth_id = _get_session_host_token()
+        if current_host_oauth_id:
+            _bind_room_host_token(target_gm, current_host_oauth_id)
+        host_redirect_uri = _get_host_redirect_uri()
         thread = threading.Thread(
             target=_run_setup_job,
             args=(target_gm, combined_sources),
@@ -942,6 +1127,8 @@ def create_app(
                 "song_mode": song_mode,
                 "songs_per_player": songs_per_player,
                 "preserve_lobby": True,
+                "host_oauth_id": current_host_oauth_id,
+                "host_redirect_uri": host_redirect_uri,
             },
             daemon=True,
         )
@@ -967,16 +1154,23 @@ def create_app(
     @app.route("/auth/host/login")
     def auth_host_login():
         host_state = f"host_{secrets.token_urlsafe(16)}"
+        redirect_uri = _get_host_redirect_uri()
+        target_gm = _resolve_host_game()
         with oauth_lock:
-            pending_host_oauth.update(
-                {
-                    "state": host_state,
-                    "event": None,
-                    "error": None,
-                    "redirect_to": "/host",
-                }
-            )
-        auth_url = sp.get_authorize_url(state=host_state)
+            pending_host_oauth[host_state] = {
+                "event": None,
+                "error": None,
+                "redirect_to": "/host",
+                "redirect_uri": redirect_uri,
+                "room_id": id(target_gm),
+                "host_oauth_id": None,
+                "created_at": time.time(),
+            }
+        if _is_web_host_oauth():
+            oauth = sp.create_host_oauth(redirect_uri=redirect_uri, state=host_state)
+            auth_url = oauth.get_authorize_url()
+        else:
+            auth_url = sp.get_authorize_url(state=host_state)
         if not auth_url:
             flash("Spotify authorization URL is unavailable. Check Spotify credentials.", "error")
             return redirect(url_for("host_setup"))
@@ -988,22 +1182,17 @@ def create_app(
         code = request.args.get("code")
         state = request.args.get("state") or ""
 
-        host_ev: threading.Event | None = None
-        host_redirect_to: str | None = None
-        is_host_callback = False
-        with oauth_lock:
-            expected_host_state = pending_host_oauth.get("state")
-            if expected_host_state and hmac.compare_digest(state, expected_host_state):
-                is_host_callback = True
-                pending_host_oauth["state"] = None
-                host_ev = pending_host_oauth.get("event")
-                host_redirect_to = pending_host_oauth.get("redirect_to")
-                pending_host_oauth["redirect_to"] = None
+        host_entry: dict[str, Any] | None = None
+        if state:
+            with oauth_lock:
+                host_entry = pending_host_oauth.pop(state, None)
 
-        if is_host_callback:
+        if host_entry is not None:
+            host_ev: threading.Event | None = host_entry.get("event")
+            host_redirect_to: str | None = host_entry.get("redirect_to")
             if request.args.get("error") or not code:
                 with oauth_lock:
-                    pending_host_oauth["error"] = "Spotify authorization was denied."
+                    host_entry["error"] = "Spotify authorization was denied."
                 if host_ev is not None:
                     host_ev.set()
                 if host_redirect_to:
@@ -1016,11 +1205,32 @@ def create_app(
                 )
 
             try:
-                sp.complete_host_auth(code)
+                if _is_web_host_oauth():
+                    oauth = sp.create_host_oauth(redirect_uri=host_entry.get("redirect_uri"))
+                    token_info = oauth.get_access_token(code, as_dict=True, check_cache=False)
+                    if not isinstance(token_info, dict) or not token_info.get("access_token"):
+                        raise ValueError("Missing access_token in Spotify response")
+                    host_oauth_id = session.get("host_spotify_oauth_id") or secrets.token_urlsafe(24)
+                    now_ts = time.time()
+                    with oauth_lock:
+                        host_oauth_tokens[host_oauth_id] = {
+                            "token_info": token_info,
+                            "redirect_uri": host_entry.get("redirect_uri") or cfg.spotify_redirect_uri,
+                            "updated_at": now_ts,
+                        }
+                        if host_entry.get("room_id") is not None:
+                            room_host_oauth[int(host_entry["room_id"])] = host_oauth_id
+                        host_entry["host_oauth_id"] = host_oauth_id
+                        host_entry["error"] = None
+                    session["host_spotify_oauth_id"] = host_oauth_id
+                else:
+                    sp.complete_host_auth(code)
+                    with oauth_lock:
+                        host_entry["error"] = None
             except Exception as exc:
                 logger.warning("Host Spotify OAuth callback error: %s", exc)
                 with oauth_lock:
-                    pending_host_oauth["error"] = "Spotify token exchange failed."
+                    host_entry["error"] = "Spotify token exchange failed."
                 if host_ev is not None:
                     host_ev.set()
                 if host_redirect_to:
@@ -1032,8 +1242,6 @@ def create_app(
                     502,
                 )
 
-            with oauth_lock:
-                pending_host_oauth["error"] = None
             if host_ev is not None:
                 host_ev.set()
             if host_redirect_to:
@@ -1085,14 +1293,28 @@ def create_app(
 
     @app.route("/api/host/spotify")
     def api_host_spotify():
-        if not sp.has_cached_token():
+        host_token, host_oauth_id = _get_session_host_token()
+        if _is_web_host_oauth():
+            if host_token is None:
+                return jsonify({"connected": False, "devices": [], "active_device": None})
+        elif host_token is None and not sp.has_cached_token():
             return jsonify({"connected": False, "devices": [], "active_device": None})
         try:
-            return jsonify(sp.fetch_host_status())
+            status = (
+                sp.fetch_host_status(token_info=host_token)
+                if host_token is not None
+                else sp.fetch_host_status()
+            )
+            return jsonify(status)
         except SpotifyOauthError as exc:
             logger.warning("Host Spotify OAuth error during status check: %s", exc)
             if "invalid_grant" in str(exc):
-                _clear_host_cache()
+                if host_oauth_id:
+                    session.pop("host_spotify_oauth_id", None)
+                    with oauth_lock:
+                        host_oauth_tokens.pop(host_oauth_id, None)
+                elif not _is_web_host_oauth():
+                    _clear_host_cache()
                 return jsonify(
                     {
                         "connected": False,
@@ -1122,7 +1344,15 @@ def create_app(
 
     @app.route("/api/host/spotify/logout", methods=["POST"])
     def api_host_spotify_logout():
-        _clear_host_cache()
+        host_oauth_id = session.pop("host_spotify_oauth_id", None)
+        if host_oauth_id:
+            with oauth_lock:
+                host_oauth_tokens.pop(host_oauth_id, None)
+                for rid, bound_id in list(room_host_oauth.items()):
+                    if bound_id == host_oauth_id:
+                        room_host_oauth.pop(rid, None)
+        if not _is_web_host_oauth():
+            _clear_host_cache()
         return jsonify({"connected": False})
 
     @app.route("/api/spotify/me")
@@ -1193,9 +1423,15 @@ def create_app(
 
         if source_type in {"liked_songs", "top_short", "top_medium", "top_long", "spotify_playlist"}:
             if use_host_spotify:
-                if not sp.has_cached_token():
-                    return jsonify({"error": "Connect your Spotify account to use this source."}), 401
-                token_info = None
+                host_token, _ = _get_session_host_token()
+                if _is_web_host_oauth():
+                    if host_token is None:
+                        return jsonify({"error": "Connect your Spotify account to use this source."}), 401
+                    token_info = host_token
+                else:
+                    if host_token is None and not sp.has_cached_token():
+                        return jsonify({"error": "Connect your Spotify account to use this source."}), 401
+                    token_info = host_token
                 raw_user = re.sub(r"[<>]", "", str(data.get("spotify_user") or "Host")).strip()[:64]
                 display_name = raw_user or "Host"
             elif not token_info:
@@ -1286,10 +1522,11 @@ def create_app(
         payload, err = target_gm.replay_with_new_songs()
         if err or payload is None:
             return jsonify({"error": err or "Could not replay game."}), 400
-        if target_gm is gm:
-            supervisor.note_transition()
+        has_auth, _ = _get_room_host_token(target_gm, allow_session=True)
+        if has_auth:
+            supervisor.note_transition(target_gm)
             try:
-                _start_current_song_playback()
+                _start_current_song_playback(target_gm, allow_session=True)
             except Exception as exc:
                 logger.debug("Playback start on replay skipped: %s", exc)
         return jsonify(payload)
@@ -1308,8 +1545,19 @@ def create_app(
         token_info, _ = _get_fresh_player_token(oauth_id)
 
         if token_info is None:
-            if as_host and sp.has_cached_token():
-                token_info = None
+            if as_host:
+                host_token, _ = _get_session_host_token()
+                if host_token is not None:
+                    token_info = host_token
+                elif not _is_web_host_oauth() and sp.has_cached_token():
+                    token_info = None
+                else:
+                    return jsonify(
+                        {
+                            "error": "Connect your Spotify account to like tracks.",
+                            "needs_spotify": True,
+                        }
+                    ), 401
             else:
                 return jsonify(
                     {
@@ -1489,27 +1737,45 @@ def create_app(
             return jsonify({"error": err}), status_code
         return jsonify(payload)
 
-    def _start_current_song_playback(target_gm: GameManager | None = None) -> str:
+    def _start_current_song_playback(
+        target_gm: GameManager | None = None,
+        *,
+        allow_session: bool = False,
+    ) -> str:
         """Start or resume the current song on Spotify without dropping mobile audio focus."""
         active_gm = target_gm or gm
         song = active_gm.get_current_song()
         if song is None:
             return "no_song"
 
+        has_auth, token_info = _get_room_host_token(active_gm, allow_session=allow_session)
+        if not has_auth:
+            raise PermissionError("Connect your Spotify account to control playback.")
+
         next_song_uri = active_gm.get_next_song_uri()
         current_idx = active_gm.current_index
 
-        current_playback = sp.current_playback()
+        current_playback = (
+            sp.current_playback(token_info=token_info)
+            if token_info is not None
+            else sp.current_playback()
+        )
         current_item = (current_playback or {}).get("item")
         if current_item and current_item.get("uri") == song.uri:
             if not current_playback.get("is_playing"):
-                sp.start_playback()
+                if token_info is not None:
+                    sp.start_playback(token_info=token_info)
+                else:
+                    sp.start_playback()
                 return "resumed"
 
             if active_gm.last_queued_index != current_idx:
                 if next_song_uri:
                     try:
-                        sp.add_to_queue(next_song_uri)
+                        if token_info is not None:
+                            sp.add_to_queue(next_song_uri, token_info=token_info)
+                        else:
+                            sp.add_to_queue(next_song_uri)
                     except Exception:
                         pass
                 active_gm.last_queued_index = current_idx
@@ -1520,10 +1786,12 @@ def create_app(
         if next_song_uri:
             uris.append(next_song_uri)
 
-        sp.start_playback(uris=uris)
+        if token_info is not None:
+            sp.start_playback(uris=uris, token_info=token_info)
+        else:
+            sp.start_playback(uris=uris)
         active_gm.last_queued_index = current_idx
-        if active_gm is gm:
-            supervisor.note_transition()
+        supervisor.note_transition(active_gm)
         return "playing"
 
     supervisor = PlaybackSupervisor(
@@ -1532,6 +1800,8 @@ def create_app(
         _start_current_song_playback,
         spotify_poll_interval=6.0 if should_start_supervisor else 0.0,
         room_registry=room_registry,
+        get_room_token_fn=_get_room_host_token,
+        on_evict_fn=_cleanup_stale_host_tokens,
     )
     app.playback_supervisor = supervisor  # type: ignore[attr-defined]
     if should_start_supervisor:
@@ -1552,15 +1822,19 @@ def create_app(
         payload, err = target_gm.vote_skip(room_code, token, expected_index=expected_index)
         if err:
             return jsonify({"error": err}), 400
-        if payload and payload.get("skipped") and target_gm is gm:
-            supervisor.note_transition()
-            try:
-                if target_gm.get_current_song() is not None:
-                    _start_current_song_playback()
-                else:
-                    sp.pause_playback()
-            except Exception as exc:
-                logger.warning("Playback transition on vote-skip failed: %s", exc)
+        if payload and payload.get("skipped"):
+            has_auth, token_info = _get_room_host_token(target_gm)
+            if has_auth:
+                supervisor.note_transition(target_gm)
+                try:
+                    if target_gm.get_current_song() is not None:
+                        _start_current_song_playback(target_gm)
+                    elif token_info is not None:
+                        sp.pause_playback(token_info=token_info)
+                    else:
+                        sp.pause_playback()
+                except Exception as exc:
+                    logger.warning("Playback transition on vote-skip failed: %s", exc)
         return jsonify(payload)
 
     @app.route("/api/current")
@@ -1574,8 +1848,10 @@ def create_app(
             return jsonify({"error": "No song to play"}), 400
 
         try:
-            status = _start_current_song_playback(target_gm)
+            status = _start_current_song_playback(target_gm, allow_session=True)
             return jsonify({"status": status})
+        except PermissionError as exc:
+            return jsonify({"error": str(exc)}), 401
         except SpotifyException as exc:
             logger.error("Spotify playback error: %s", exc)
             return jsonify(
@@ -1587,8 +1863,15 @@ def create_app(
 
     @app.route("/api/pause", methods=["POST"])
     def api_pause():
+        target_gm = _resolve_host_game()
+        has_auth, token_info = _get_room_host_token(target_gm, allow_session=True)
+        if not has_auth:
+            return jsonify({"error": "Connect your Spotify account to control playback."}), 401
         try:
-            sp.pause_playback()
+            if token_info is not None:
+                sp.pause_playback(token_info=token_info)
+            else:
+                sp.pause_playback()
             return jsonify({"status": "paused"})
         except SpotifyException as exc:
             logger.error("Spotify pause error: %s", exc)
@@ -1604,15 +1887,13 @@ def create_app(
         if expected_index is not None and not _is_strict_int(expected_index):
             return jsonify({"error": "Invalid 'expected_index' parameter"}), 400
         target_gm = _resolve_host_game()
-        if target_gm is gm:
-            supervisor.note_transition()
+        supervisor.note_transition(target_gm)
         return jsonify(target_gm.advance(expected_index=expected_index))
 
     @app.route("/api/previous", methods=["POST"])
     def api_previous():
         target_gm = _resolve_host_game()
-        if target_gm is gm:
-            supervisor.note_transition()
+        supervisor.note_transition(target_gm)
         return jsonify(target_gm.previous())
 
     @app.route("/api/jump", methods=["POST"])
@@ -1622,8 +1903,7 @@ def create_app(
         if not _is_strict_int(new_index):
             return jsonify({"error": "Invalid 'index' parameter"}), 400
         target_gm = _resolve_host_game()
-        if target_gm is gm:
-            supervisor.note_transition()
+        supervisor.note_transition(target_gm)
         return jsonify(target_gm.jump_to(new_index))
 
     @app.route("/api/status")
@@ -1631,12 +1911,15 @@ def create_app(
         target_gm = _resolve_host_game()
         host_mp = target_gm.get_host_round_state()
         try:
+            has_auth, token_info = _get_room_host_token(target_gm, allow_session=True)
             cache_hit, playback, cache_err = (
-                supervisor.get_cached_playback() if target_gm is gm else (False, None, None)
+                supervisor.get_cached_playback(target_gm) if has_auth else (False, None, None)
             )
-            if target_gm is gm:
+            if has_auth:
                 if cache_hit and cache_err is None:
                     pass
+                elif token_info is not None:
+                    playback = sp.current_playback(token_info=token_info)
                 else:
                     playback = sp.current_playback()
             else:

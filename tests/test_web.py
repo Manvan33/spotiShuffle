@@ -400,18 +400,17 @@ class TestWebApp(unittest.TestCase):
         import time
         from urllib.parse import parse_qs, urlparse
 
-        token_ready = {"done": False}
         self.spotify.uses_web_oauth.return_value = True
-        self.spotify.has_cached_token.side_effect = lambda: token_ready["done"]
-        self.spotify.get_authorize_url.side_effect = (
-            lambda state=None: f"https://accounts.spotify.com/authorize?state={state}"
+        fake_host_oauth = MagicMock()
+        fake_host_oauth.get_authorize_url.side_effect = lambda: (
+            f"https://accounts.spotify.com/authorize?state={self.spotify.create_host_oauth.call_args.kwargs['state']}"
         )
-
-        def fake_complete(code: str) -> None:
-            self.assertEqual(code, "host_code_123")
-            token_ready["done"] = True
-
-        self.spotify.complete_host_auth.side_effect = fake_complete
+        fake_host_oauth.get_access_token.return_value = {
+            "access_token": "tok_host_a",
+            "refresh_token": "ref_host_a",
+            "expires_at": int(time.time()) + 3600,
+        }
+        self.spotify.create_host_oauth.return_value = fake_host_oauth
         self.spotify.fetch_playlist_songs.return_value = [
             Song(player="Alice", title="T1", artist="A1", uri="spotify:track:1", duration_ms=100_000)
         ]
@@ -437,7 +436,7 @@ class TestWebApp(unittest.TestCase):
         cb_res = self.client.get(f"/auth/spotify/callback?code=host_code_123&state={state}")
         self.assertEqual(cb_res.status_code, 200)
         self.assertIn(b"Spotify connected", cb_res.data)
-        self.spotify.complete_host_auth.assert_called_once_with("host_code_123")
+        self.spotify.complete_host_auth.assert_not_called()
 
         prog = {}
         for _ in range(50):
@@ -448,6 +447,100 @@ class TestWebApp(unittest.TestCase):
 
         self.assertEqual(prog["status"], "done")
         self.assertEqual(prog["tracks_loaded"], 1)
+        self.assertEqual(
+            self.spotify.fetch_playlist_songs.call_args.kwargs.get("token_info", {}).get("access_token"),
+            "tok_host_a",
+        )
+
+    def test_host_spotify_sessions_are_isolated_between_users(self) -> None:
+        import time
+        from urllib.parse import parse_qs, urlparse
+
+        self.spotify.uses_web_oauth.return_value = True
+        self.spotify.has_cached_token.return_value = True  # Even if a stale .cache existed, web mode ignores it!
+        self.spotify.extract_track_id.return_value = "track123"
+
+        def fake_create_host_oauth(redirect_uri=None, state=None):
+            oauth = MagicMock()
+            oauth.get_authorize_url.return_value = f"https://accounts.spotify.com/authorize?state={state}"
+
+            def fake_exchange(code, as_dict=True, check_cache=False):
+                return {
+                    "access_token": f"tok_{code}",
+                    "refresh_token": f"ref_{code}",
+                    "expires_at": int(time.time()) + 3600,
+                }
+
+            oauth.get_access_token.side_effect = fake_exchange
+            return oauth
+
+        self.spotify.create_host_oauth.side_effect = fake_create_host_oauth
+        self.spotify.fetch_host_status.side_effect = lambda token_info=None: {
+            "connected": True,
+            "id": token_info["access_token"],
+            "display_name": "Nestor" if token_info["access_token"] == "tok_nestor" else "Friend",
+            "playlists": [],
+            "devices": [],
+            "active_device": None,
+        }
+
+        client_a = self.app.test_client()
+        client_b = self.app.test_client()
+
+        # Both visit /host -> each gets their own isolated room
+        self.assertEqual(client_a.get("/host").status_code, 200)
+        self.assertEqual(client_b.get("/host").status_code, 200)
+        room_a = client_a.get("/api/lobby/state").get_json()["room_code"]
+        room_b = client_b.get("/api/lobby/state").get_json()["room_code"]
+        self.assertNotEqual(room_a, room_b)
+
+        # Host A connects Spotify
+        login_a = client_a.get("/auth/host/login")
+        self.assertEqual(login_a.status_code, 302)
+        state_a = parse_qs(urlparse(login_a.headers["Location"]).query)["state"][0]
+        cb_a = client_a.get(f"/auth/spotify/callback?code=nestor&state={state_a}")
+        self.assertEqual(cb_a.status_code, 302)
+
+        # Host A is connected as Nestor; Host B is STILL disconnected!
+        status_a = client_a.get("/api/host/spotify").get_json()
+        status_b = client_b.get("/api/host/spotify").get_json()
+        self.assertTrue(status_a["connected"])
+        self.assertEqual(status_a["display_name"], "Nestor")
+        self.assertFalse(status_b["connected"])
+
+        # Host B cannot register using Host A's Spotify, like as host, or pause Host A's playback
+        reg_b = client_b.post(
+            f"/api/room/{room_b}/register",
+            json={"name": "Friend", "source_type": "liked_songs", "use_host_spotify": True},
+        )
+        self.assertEqual(reg_b.status_code, 401)
+
+        like_b = client_b.post(
+            "/api/track/like",
+            json={"uri": "spotify:track:track123", "liked": True, "as_host": True},
+        )
+        self.assertEqual(like_b.status_code, 401)
+
+        pause_b = client_b.post("/api/pause")
+        self.assertEqual(pause_b.status_code, 401)
+        self.spotify.pause_playback.assert_not_called()
+
+        # Host B connects their own Spotify -> isolated token and logout doesn't affect Host A
+        login_b = client_b.get("/auth/host/login")
+        state_b = parse_qs(urlparse(login_b.headers["Location"]).query)["state"][0]
+        self.assertEqual(client_b.get(f"/auth/spotify/callback?code=friend&state={state_b}").status_code, 302)
+
+        self.assertEqual(client_b.get("/api/host/spotify").get_json()["display_name"], "Friend")
+        self.assertEqual(client_b.post("/api/pause").status_code, 200)
+        self.assertEqual(
+            self.spotify.pause_playback.call_args.kwargs["token_info"]["access_token"],
+            "tok_friend",
+        )
+
+        # Host B logs out -> Host A remains connected!
+        self.assertEqual(client_b.post("/api/host/spotify/logout").status_code, 200)
+        self.assertFalse(client_b.get("/api/host/spotify").get_json()["connected"])
+        self.assertTrue(client_a.get("/api/host/spotify").get_json()["connected"])
 
     def test_register_rejects_angle_brackets_in_name(self) -> None:
         self.client.get("/host")

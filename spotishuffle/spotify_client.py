@@ -113,6 +113,19 @@ class SpotifyService:
         if auth_manager is not None and hasattr(auth_manager, "get_access_token"):
             auth_manager.get_access_token(as_dict=False)
 
+    def create_host_oauth(
+        self, redirect_uri: str | None = None, state: str | None = None
+    ) -> SpotifyOAuth:
+        """Create an isolated, in-memory SpotifyOAuth instance for a web host session."""
+        return SpotifyOAuth(
+            scope=self._config.spotify_scope,
+            redirect_uri=redirect_uri or self._config.spotify_redirect_uri,
+            state=state,
+            open_browser=False,
+            cache_handler=MemoryCacheHandler(),
+            show_dialog=True,
+        )
+
     def create_player_oauth(self, redirect_uri: str, state: str | None = None) -> SpotifyOAuth:
         """Create an isolated, in-memory SpotifyOAuth instance for a player login."""
         return SpotifyOAuth(
@@ -167,20 +180,29 @@ class SpotifyService:
         user_client = self.client_from_token(token_info)
         return self._extract_profile_and_playlists(user_client)
 
-    def fetch_host_profile_and_playlists(self) -> dict[str, Any]:
-        """Fetch the host's Spotify display name and playlists."""
-        return self._extract_profile_and_playlists(self.client)
+    def _resolve_client(self, token_info: dict[str, Any] | None = None) -> spotipy.Spotify:
+        """Return a token-scoped Spotipy client when token_info is provided, else the default client."""
+        return self.client_from_token(token_info) if token_info else self.client
 
-    def fetch_host_status(self) -> dict[str, Any]:
+    def fetch_host_profile_and_playlists(
+        self, *, token_info: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Fetch the host's Spotify display name and playlists."""
+        return self._extract_profile_and_playlists(self._resolve_client(token_info))
+
+    def fetch_host_status(
+        self, *, token_info: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Fetch host Spotify connection status, playlists, and available playback devices."""
-        if not self.has_cached_token():
+        if token_info is None and not self.has_cached_token():
             return {"connected": False, "devices": [], "active_device": None}
 
-        profile_data = self.fetch_host_profile_and_playlists()
+        host_client = self._resolve_client(token_info)
+        profile_data = self._extract_profile_and_playlists(host_client)
         devices: list[dict[str, Any]] = []
         active_device: dict[str, Any] | None = None
         try:
-            raw_devices = (self.client.devices() or {}).get("devices") or []
+            raw_devices = (host_client.devices() or {}).get("devices") or []
             for dev in raw_devices:
                 if not isinstance(dev, dict):
                     continue
@@ -273,12 +295,15 @@ class SpotifyService:
         player: str,
         playlist_link: str,
         on_progress: Callable[[int], None] | None = None,
+        *,
+        token_info: dict[str, Any] | None = None,
     ) -> list[Song]:
         """Fetch all playable tracks from a Spotify playlist (handles pagination)."""
         return self.fetch_user_source_songs(
             player,
             "playlist_url",
             playlist_link,
+            token_info=token_info,
             on_progress=on_progress,
         )
 
@@ -319,8 +344,10 @@ class SpotifyService:
             duration_ms=int(track.get("duration_ms") or 0),
         )
 
-    def current_playback(self) -> dict[str, Any] | None:
-        return self.client.current_playback()
+    def current_playback(
+        self, *, token_info: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        return self._resolve_client(token_info).current_playback()
 
     @staticmethod
     def extract_track_id(track_uri: str) -> str | None:
@@ -359,10 +386,12 @@ class SpotifyService:
         track_id, user_client = self._resolve_track_and_client(track_uri, token_info)
         user_client.current_user_saved_tracks_delete([track_id])
 
-    def get_preferred_device_id(self) -> str | None:
+    def get_preferred_device_id(
+        self, *, token_info: dict[str, Any] | None = None
+    ) -> str | None:
         """Return the active Spotify Connect device id, or the best available fallback."""
         try:
-            raw_devices = (self.client.devices() or {}).get("devices") or []
+            raw_devices = (self._resolve_client(token_info).devices() or {}).get("devices") or []
         except Exception:
             return None
 
@@ -384,8 +413,11 @@ class SpotifyService:
         self,
         uris: list[str] | None = None,
         device_id: str | None = None,
+        *,
+        token_info: dict[str, Any] | None = None,
     ) -> None:
-        target_device = device_id or self.get_preferred_device_id()
+        host_client = self._resolve_client(token_info)
+        target_device = device_id or self.get_preferred_device_id(token_info=token_info)
         kwargs: dict[str, Any] = {}
         if target_device:
             kwargs["device_id"] = target_device
@@ -393,24 +425,31 @@ class SpotifyService:
             kwargs["uris"] = uris
 
         try:
-            self.client.start_playback(**kwargs)
+            host_client.start_playback(**kwargs)
         except Exception:
             if not target_device:
                 raise
             # Mobile Spotify Connect devices sometimes require an explicit transfer
             # after going idle in the background before accepting start_playback.
             try:
-                self.client.transfer_playback(device_id=target_device, force_play=False)
+                host_client.transfer_playback(device_id=target_device, force_play=False)
             except Exception:
                 pass
-            self.client.start_playback(**kwargs)
+            host_client.start_playback(**kwargs)
 
-    def pause_playback(self) -> None:
-        self.client.pause_playback()
+    def pause_playback(self, *, token_info: dict[str, Any] | None = None) -> None:
+        self._resolve_client(token_info).pause_playback()
 
-    def add_to_queue(self, uri: str, device_id: str | None = None) -> None:
-        target_device = device_id or self.get_preferred_device_id()
+    def add_to_queue(
+        self,
+        uri: str,
+        device_id: str | None = None,
+        *,
+        token_info: dict[str, Any] | None = None,
+    ) -> None:
+        host_client = self._resolve_client(token_info)
+        target_device = device_id or self.get_preferred_device_id(token_info=token_info)
         if target_device:
-            self.client.add_to_queue(uri, device_id=target_device)
+            host_client.add_to_queue(uri, device_id=target_device)
         else:
-            self.client.add_to_queue(uri)
+            host_client.add_to_queue(uri)
