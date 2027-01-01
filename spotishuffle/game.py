@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import queue
 import random
 import re
 import secrets
@@ -247,6 +248,41 @@ class GameManager:
         self._round_song_options: list[str] = []
         self._round_artist_options: list[str] = []
         self._round_history: dict[int, dict[str, Any]] = {}
+        self._state_version: int = 1
+        self._last_activity_at: float = time.monotonic()
+        self._subscribers: set[queue.Queue[int]] = set()
+
+    def _bump_version_locked(self) -> int:
+        self._state_version += 1
+        self._last_activity_at = time.monotonic()
+        ver = self._state_version
+        for sub in list(self._subscribers):
+            try:
+                sub.put_nowait(ver)
+            except queue.Full:
+                pass
+        return ver
+
+    def subscribe(self) -> queue.Queue[int]:
+        """Register an SSE listener queue notified whenever room state changes."""
+        q: queue.Queue[int] = queue.Queue(maxsize=4)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[int]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    @property
+    def state_version(self) -> int:
+        with self._lock:
+            return self._state_version
+
+    @property
+    def last_activity_at(self) -> float:
+        with self._lock:
+            return self._last_activity_at
 
     def _generate_room_code(self) -> str:
         return "".join(self._rng.choice(ROOM_CODE_ALPHABET) for _ in range(4))
@@ -300,6 +336,7 @@ class GameManager:
         self._reveal_deadline = (
             now + self._scoring_window_seconds if self._auto_reveal_enabled else None
         )
+        self._bump_version_locked()
 
     def set_auto_reveal(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
@@ -308,6 +345,7 @@ class GameManager:
                 self._reveal_deadline = self._clock() + self._scoring_window_seconds
             else:
                 self._reveal_deadline = None
+            self._bump_version_locked()
             return {
                 "auto_reveal_enabled": self._auto_reveal_enabled,
                 "reveal_remaining_s": self._reveal_remaining_locked(),
@@ -317,6 +355,12 @@ class GameManager:
         if not self._auto_reveal_enabled or self._round_revealed or self._reveal_deadline is None:
             return None
         return max(0, int(round(self._reveal_deadline - self._clock())))
+
+    def _reveal_deadline_epoch_ms_locked(self) -> int | None:
+        if not self._auto_reveal_enabled or self._round_revealed or self._reveal_deadline is None:
+            return None
+        remaining_s = max(0.0, self._reveal_deadline - self._clock())
+        return int((time.time() + remaining_s) * 1000)
 
     def _check_auto_reveal_locked(self) -> dict[str, Any] | None:
         """Automatically reveal the current round once its server-side deadline expires."""
@@ -511,6 +555,7 @@ class GameManager:
                 "spotify_user": spotify_user,
                 "client_token": client_token,
             }
+            self._bump_version_locked()
             return {
                 "room_code": self._room_code,
                 "player": clean_name,
@@ -521,7 +566,10 @@ class GameManager:
 
     def remove_lobby_player(self, name: str) -> bool:
         with self._lock:
-            return self._lobby_players.pop(name, None) is not None
+            removed = self._lobby_players.pop(name, None) is not None
+            if removed:
+                self._bump_version_locked()
+            return removed
 
     def get_lobby_players_public(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -640,6 +688,7 @@ class GameManager:
                 return {
                     "finished": True,
                     "game_id": self._game_id,
+                    "state_version": self._state_version,
                     "room_code": self._room_code,
                     "guess_owner": self._guess_owner,
                     "guess_song": self._guess_song,
@@ -709,6 +758,7 @@ class GameManager:
         with self._lock:
             if player in self._scores:
                 self._scores[player] += delta
+                self._bump_version_locked()
             return dict(self._scores)
 
     def find_playing_index(self, current_uri: str | None) -> int:
@@ -792,6 +842,7 @@ class GameManager:
             token = existing_token or secrets.token_urlsafe(16)
             self._joined_by_player[player_name] = token
             self._player_by_token[token] = player_name
+            self._bump_version_locked()
             return {
                 "room_code": self._room_code,
                 "player": player_name,
@@ -863,12 +914,30 @@ class GameManager:
             else:
                 return None, "Invalid guess type."
 
+            self._maybe_shorten_reveal_deadline_locked()
+            self._bump_version_locked()
             return {
                 "status": "locked",
                 "type": guess_type,
                 "guess": guess.strip(),
                 "elapsed_s": elapsed_s,
             }, None
+
+    def _maybe_shorten_reveal_deadline_locked(self, max_remaining_s: float = 10.0) -> None:
+        """Shorten auto-reveal countdown to at most 10s once every joined player has completed all votes."""
+        if (
+            not self._auto_reveal_enabled
+            or self._round_revealed
+            or self._reveal_deadline is None
+            or not self._joined_by_player
+        ):
+            return
+        if len(self._completed_voters_locked()) < len(self._joined_by_player):
+            return
+        now = self._clock()
+        capped = now + max_remaining_s
+        if self._reveal_deadline > capped:
+            self._reveal_deadline = capped
 
     def reveal_round(self) -> dict[str, Any]:
         """Reveal the current song/owner and award Kahoot-style speed points once."""
@@ -929,6 +998,7 @@ class GameManager:
                     "song_votes": {k: dict(v) for k, v in self._song_votes.items()},
                     "artist_votes": {k: dict(v) for k, v in self._artist_votes.items()},
                 }
+                self._bump_version_locked()
 
             return {
                 "finished": False,
@@ -1324,6 +1394,7 @@ class GameManager:
                     "skip_needed": needed,
                 }, None
 
+            self._bump_version_locked()
             return {
                 "skipped": False,
                 "skip_votes": count,
@@ -1339,6 +1410,7 @@ class GameManager:
             state: dict[str, Any] = {
                 "room_code": self._room_code,
                 "game_id": self._game_id,
+                "state_version": self._state_version,
                 "current_index": self._current_index,
                 "finished": finished,
                 "hide_scores": self._is_final_stretch_locked(),
@@ -1383,6 +1455,7 @@ class GameManager:
                         return {
                             "waiting": True,
                             "finished": False,
+                            "state_version": self._state_version,
                             "room_code": self._room_code,
                             "me": entry["name"],
                             "source_label": entry["source_label"],
@@ -1437,6 +1510,7 @@ class GameManager:
                 return {
                     "finished": True,
                     "game_id": self._game_id,
+                    "state_version": self._state_version,
                     "room_code": self._room_code,
                     "me": voter,
                     "my_score": self._scores.get(voter, 0),
@@ -1455,6 +1529,7 @@ class GameManager:
             payload: dict[str, Any] = {
                 "finished": False,
                 "game_id": self._game_id,
+                "state_version": self._state_version,
                 "room_code": self._room_code,
                 "me": voter,
                 "my_score": None if hide_scores else self._scores.get(voter, 0),
@@ -1483,6 +1558,7 @@ class GameManager:
                 "my_skip_vote": voter in self._skip_votes,
                 "auto_reveal_enabled": self._auto_reveal_enabled,
                 "reveal_remaining_s": self._reveal_remaining_locked(),
+                "reveal_deadline_epoch_ms": self._reveal_deadline_epoch_ms_locked(),
                 "reveal_total_s": int(self._scoring_window_seconds),
                 "leaderboard": leaderboard,
             }

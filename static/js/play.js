@@ -18,7 +18,12 @@
     let playerToken = null;
     let playerName = null;
     let pollTimer = null;
-    let pollIntervalMs = 1000;
+    let pollIntervalMs = 2500;
+    let eventSource = null;
+    let lastStateEtag = null;
+    let revealCountdownTimer = null;
+    let revealDeadlineEpochMs = null;
+    let revealTotalSeconds = 30;
     let lastGameId = null;
     let isSubmittingVote = false;
     let lastRoundIndex = null;
@@ -435,10 +440,59 @@
         }
     }
 
+    function stopRevealCountdown() {
+        if (revealCountdownTimer) {
+            clearInterval(revealCountdownTimer);
+            revealCountdownTimer = null;
+        }
+        revealDeadlineEpochMs = null;
+        if (els.pRevealTimer) {
+            els.pRevealTimer.classList.remove("urgent");
+            els.pRevealTimer.hidden = true;
+        }
+    }
+
+    function tickRevealCountdown() {
+        if (!els.pRevealTimer || !els.pRevealSec || !revealDeadlineEpochMs) return;
+        const remMs = Math.max(0, revealDeadlineEpochMs - Date.now());
+        const remSec = Math.ceil(remMs / 1000);
+        const totalMs = Math.max(1000, revealTotalSeconds * 1000);
+        const pct = Math.max(0, Math.min(100, (remMs / totalMs) * 100));
+        setText(els.pRevealSec, `${remSec}s`);
+        if (els.pRevealBar) els.pRevealBar.style.width = `${pct.toFixed(1)}%`;
+        els.pRevealTimer.classList.toggle("urgent", remSec <= 5);
+        els.pRevealTimer.hidden = false;
+    }
+
+    function syncRevealCountdown(state) {
+        if (!els.pRevealTimer || !els.pRevealSec) return;
+        if (state.revealed || (typeof state.reveal_deadline_epoch_ms !== "number" && typeof state.reveal_remaining_s !== "number")) {
+            stopRevealCountdown();
+            return;
+        }
+        revealTotalSeconds = Number(state.reveal_total_s || 30);
+        const nextDeadline =
+            typeof state.reveal_deadline_epoch_ms === "number"
+                ? state.reveal_deadline_epoch_ms
+                : Date.now() + Number(state.reveal_remaining_s) * 1000;
+        // Only re-anchor if drift > 1.2s so the bar never jitters
+        if (!revealDeadlineEpochMs || Math.abs(nextDeadline - revealDeadlineEpochMs) > 1200) {
+            revealDeadlineEpochMs = nextDeadline;
+        }
+        tickRevealCountdown();
+        if (!revealCountdownTimer) {
+            revealCountdownTimer = setInterval(tickRevealCountdown, 250);
+        }
+    }
+
     function stopPolling() {
         if (pollTimer) {
             clearInterval(pollTimer);
             pollTimer = null;
+        }
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
         }
     }
 
@@ -593,6 +647,8 @@
         clearRoundTransition();
         clearRevealSequence();
         stopTrackProgress();
+        stopRevealCountdown();
+        lastStateEtag = null;
         clearSession();
         playerToken = null;
         playerName = null;
@@ -1086,8 +1142,9 @@
             clearRoundTransition();
             clearRevealSequence();
             stopTrackProgress();
-            if (pollIntervalMs !== 2500 || !pollTimer) {
-                startPolling(2500);
+            stopRevealCountdown();
+            if (!eventSource && (pollIntervalMs !== 4000 || !pollTimer)) {
+                startPolling(4000);
             }
             showScreen("finished");
             const finKey = JSON.stringify([
@@ -1112,8 +1169,8 @@
             return;
         }
 
-        if (pollIntervalMs !== 1000 && pollTimer) {
-            startPolling(1000);
+        if (!eventSource && pollIntervalMs !== 2500 && pollTimer) {
+            startPolling(2500);
         }
         if (typeof state.game_id === "number" && lastGameId !== null && state.game_id !== lastGameId) {
             lastRoundIndex = null;
@@ -1175,20 +1232,8 @@
             seenUnrevealedRoundIndex = state.index;
         }
 
-        // Reveal countdown
-        if (els.pRevealTimer && els.pRevealSec) {
-            if (!state.revealed && typeof state.reveal_remaining_s === "number") {
-                const totalS = state.reveal_total_s || 30;
-                const pct = Math.max(0, Math.min(100, (state.reveal_remaining_s / totalS) * 100));
-                els.pRevealSec.textContent = `${state.reveal_remaining_s}s`;
-                if (els.pRevealBar) els.pRevealBar.style.width = `${pct}%`;
-                els.pRevealTimer.classList.toggle("urgent", state.reveal_remaining_s <= 5);
-                els.pRevealTimer.hidden = false;
-            } else {
-                els.pRevealTimer.classList.remove("urgent");
-                els.pRevealTimer.hidden = true;
-            }
-        }
+        // Reveal countdown (pure client-side 250ms tick anchored to server deadline)
+        syncRevealCountdown(state);
 
         const justRevealed = Boolean(state.revealed && !wasRoundRevealed);
         if (state.revealed) {
@@ -1482,12 +1527,19 @@
         }
     }
 
-    async function pollState() {
+    async function pollState(forceFresh = false) {
         if (!activeRoom || !playerToken) return;
         try {
+            const headers = { "X-Player-Token": playerToken };
+            if (!forceFresh && lastStateEtag) {
+                headers["If-None-Match"] = lastStateEtag;
+            }
             const res = await fetch(`/api/room/${encodeURIComponent(activeRoom)}/state`, {
-                headers: { "X-Player-Token": playerToken },
+                headers,
             });
+            if (res.status === 304) return;
+            const etag = res.headers.get("ETag");
+            if (etag) lastStateEtag = etag;
             const data = await res.json();
             if (!res.ok) {
                 leaveToJoinScreen();
@@ -1503,12 +1555,79 @@
         }
     }
 
-    function startPolling(intervalMs = 1000) {
-        stopPolling();
+    function startFallbackPolling(intervalMs = 2500) {
+        if (pollTimer) clearInterval(pollTimer);
         pollIntervalMs = intervalMs;
-        pollState();
-        pollTimer = setInterval(pollState, intervalMs);
+        pollTimer = setInterval(() => {
+            if (!document.hidden) pollState(false);
+        }, intervalMs);
     }
+
+    function startPolling(intervalMs = 2500) {
+        stopPolling();
+        if (!activeRoom || !playerToken) return;
+        pollIntervalMs = intervalMs;
+
+        if (typeof window.EventSource === "function") {
+            const url = `/api/room/${encodeURIComponent(activeRoom)}/stream?token=${encodeURIComponent(playerToken)}`;
+            const es = new EventSource(url);
+            eventSource = es;
+
+            es.addEventListener("state", (ev) => {
+                try {
+                    const data = JSON.parse(ev.data);
+                    if (data && typeof data.state_version === "number") {
+                        lastStateEtag = `W/"v${data.state_version}"`;
+                    }
+                    renderPlayState(data);
+                } catch (err) {
+                    console.error("SSE parse error:", err);
+                }
+            });
+
+            es.addEventListener("closed", (ev) => {
+                es.close();
+                if (eventSource === es) eventSource = null;
+                let msg = "Session ended. Please rejoin.";
+                try {
+                    const d = JSON.parse(ev.data);
+                    if (d && d.error) msg = d.error;
+                } catch {}
+                leaveToJoinScreen();
+                showError(msg);
+                if (els.roomNotFoundCta) els.roomNotFoundCta.hidden = false;
+            });
+
+            es.onerror = () => {
+                // Keep SSE auto-reconnecting, but run ETag fallback polling while disconnected
+                if (!pollTimer && activeRoom && playerToken) {
+                    startFallbackPolling(intervalMs);
+                }
+            };
+
+            es.onopen = () => {
+                // SSE is healthy: stop fallback polling to keep server load near zero
+                if (pollTimer) {
+                    clearInterval(pollTimer);
+                    pollTimer = null;
+                }
+            };
+            return;
+        }
+
+        pollState(true);
+        startFallbackPolling(intervalMs);
+    }
+
+    document.addEventListener("visibilitychange", () => {
+        if (!activeRoom || !playerToken) return;
+        if (document.hidden) {
+            stopPolling();
+        } else {
+            lastStateEtag = null;
+            startPolling(pollIntervalMs);
+        }
+    });
 
     // Event bindings
     els.lookupForm.addEventListener("submit", (event) => {

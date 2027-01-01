@@ -9,14 +9,22 @@
 
     function launchConfetti(options = {}) {
         if (prefersReducedMotion()) return;
-        const count = options.count || 70;
+        const isMobile = Boolean(
+            (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) ||
+            window.innerWidth <= 768
+        );
+        const lowCore =
+            typeof navigator.hardwareConcurrency === "number" &&
+            navigator.hardwareConcurrency <= 4;
+        const rawCount = options.count || 70;
+        const count = Math.max(14, Math.round(rawCount * (lowCore ? 0.55 : isMobile ? 0.75 : 1)));
         const durationMs = options.durationMs || 2600;
         const originY = typeof options.originY === "number" ? options.originY : 0.35;
 
         const canvas = document.createElement("canvas");
         canvas.className = "confetti-canvas";
         canvas.setAttribute("aria-hidden", "true");
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const dpr = isMobile ? 1 : Math.min(window.devicePixelRatio || 1, 2);
         const width = window.innerWidth;
         const height = window.innerHeight;
         canvas.width = Math.floor(width * dpr);

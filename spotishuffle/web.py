@@ -5,18 +5,32 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import json
 import logging
+import queue
 import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import requests
 import segno
-from flask import Flask, Response, flash, jsonify, redirect, render_template, request, session, url_for
+from flask import (
+    Flask,
+    Response,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    stream_with_context,
+    url_for,
+)
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOauthError
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -106,11 +120,88 @@ def _fetch_lyrics(title: str, artist: str, duration_ms: int = 0) -> str | None:
     return None
 
 
+class RoomRegistry:
+    """Thread-safe multi-room registry enabling 200+ concurrent games with idle TTL eviction."""
+
+    def __init__(self, default_game: GameManager, *, scoring_window_seconds: float = 30.0) -> None:
+        self._lock = threading.RLock()
+        self._default_game = default_game
+        self._scoring_window_seconds = scoring_window_seconds
+        self._rooms: dict[str, GameManager] = {}
+        self.register(default_game)
+
+    @property
+    def default_game(self) -> GameManager:
+        return self._default_game
+
+    def register(self, game: GameManager) -> str:
+        with self._lock:
+            code = game.room_code.upper()
+            # Remove stale code mappings pointing to this same game instance
+            for old_code, existing in list(self._rooms.items()):
+                if existing is game and old_code != code:
+                    del self._rooms[old_code]
+            if code:
+                self._rooms[code] = game
+            return code
+
+    def get_by_code(self, code: str | None) -> GameManager | None:
+        if not code:
+            return None
+        clean = code.strip().upper()
+        with self._lock:
+            found = self._rooms.get(clean)
+            if found is not None:
+                if found.room_code.upper() == clean:
+                    return found
+                self.register(found)
+            if self._default_game.room_code.upper() == clean:
+                self.register(self._default_game)
+                return self._default_game
+            for existing in list(self._rooms.values()):
+                if existing.room_code.upper() == clean:
+                    self.register(existing)
+                    return existing
+            return None
+
+    def create_room(self) -> GameManager:
+        with self._lock:
+            new_gm = GameManager(scoring_window_seconds=self._scoring_window_seconds)
+            for _ in range(20):
+                if new_gm.room_code.upper() not in self._rooms:
+                    break
+                new_gm.ensure_lobby()
+            self.register(new_gm)
+            return new_gm
+
+    def all_games(self) -> list[GameManager]:
+        with self._lock:
+            unique: list[GameManager] = []
+            seen_ids: set[int] = set()
+            for g in (self._default_game, *self._rooms.values()):
+                if id(g) not in seen_ids:
+                    seen_ids.add(id(g))
+                    unique.append(g)
+            return unique
+
+    def evict_idle(self, max_idle_seconds: float = 7200.0) -> int:
+        now = time.monotonic()
+        removed = 0
+        with self._lock:
+            for code, g in list(self._rooms.items()):
+                if g is self._default_game:
+                    continue
+                if (now - g.last_activity_at) > max_idle_seconds:
+                    del self._rooms[code]
+                    removed += 1
+        return removed
+
+
 class PlaybackSupervisor:
-    """Server-side background loop that drives auto-reveal and Spotify track progression.
+    """Server-side background loop that drives auto-reveal and adaptive Spotify track progression.
 
     Runs independently of the host browser so locking the host's phone never freezes
-    auto-reveal or natural song transitions.
+    auto-reveal or natural song transitions, while keeping Spotify API calls minimal.
     """
 
     def __init__(
@@ -121,18 +212,23 @@ class PlaybackSupervisor:
         *,
         clock: Callable[[], float] | None = None,
         poll_interval: float = 1.0,
+        spotify_poll_interval: float = 0.0,
+        room_registry: RoomRegistry | None = None,
     ) -> None:
         self._game = game
         self._spotify = spotify
         self._start_playback_fn = start_playback_fn
         self._clock = clock or time.monotonic
         self._poll_interval = max(0.25, float(poll_interval))
+        self._spotify_poll_interval = max(0.0, float(spotify_poll_interval))
+        self._room_registry = room_registry
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._transition_grace_until: float = 0.0
         self._near_end_index: int | None = None
+        self._last_evict_ts: float = 0.0
 
         self._cached_playback: dict[str, Any] | None = None
         self._cache_ts: float = 0.0
@@ -181,6 +277,17 @@ class PlaybackSupervisor:
 
     def tick(self) -> str:
         """Run one server-side game & playback synchronization step."""
+        now = self._clock()
+
+        # 1. Server-side auto-reveal across ALL active rooms (pure in-memory, 0 Spotify calls)
+        if self._room_registry is not None:
+            for room_game in self._room_registry.all_games():
+                if room_game.is_active_round:
+                    room_game.check_auto_reveal()
+            if (now - self._last_evict_ts) > 300.0:
+                self._last_evict_ts = now
+                self._room_registry.evict_idle()
+
         if not self._game.is_active_round:
             with self._lock:
                 self._cached_playback = None
@@ -189,10 +296,27 @@ class PlaybackSupervisor:
                 self._near_end_index = None
             return "idle"
 
-        # 1. Server-side auto-reveal (works even when host screen is off)
+        # Ensure primary game auto-reveal runs even without a registry
         self._game.check_auto_reveal()
 
-        # 2. Poll Spotify playback state once per tick
+        # 2. Adaptive Spotify playback polling: ~6s mid-track, ~1.5s near track end (-80% API calls)
+        if self._spotify_poll_interval > 0:
+            with self._lock:
+                age = now - self._cache_ts if self._cache_ts > 0 else 9999.0
+                cached = self._cached_playback
+                near_end = self._near_end_index == self._game.current_index
+            needed_interval = self._spotify_poll_interval
+            if near_end:
+                needed_interval = min(needed_interval, 1.5)
+            elif isinstance(cached, dict):
+                c_item = cached.get("item") or {}
+                c_dur = int(c_item.get("duration_ms") or 0)
+                c_prog = int(cached.get("progress_ms") or 0)
+                if c_dur > 0 and (c_dur - c_prog) <= 12_000:
+                    needed_interval = min(needed_interval, 1.5)
+            if age < needed_interval:
+                return "cached"
+
         try:
             playback = self._spotify.current_playback()
             with self._lock:
@@ -290,6 +414,7 @@ def create_app(
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["SESSION_COOKIE_SECURE"] = cfg.secure_cookies
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 31536000
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)  # type: ignore[method-assign]
 
     static_version = _compute_static_version(BASE_DIR / "static")
@@ -298,6 +423,22 @@ def create_app(
     def _add_static_version(endpoint: str, values: dict[str, Any]) -> None:
         if endpoint == "static" and "v" not in values:
             values["v"] = static_version
+
+    room_registry = RoomRegistry(gm, scoring_window_seconds=cfg.auto_reveal_seconds)
+    app.room_registry = room_registry  # type: ignore[attr-defined]
+
+    def _resolve_host_game() -> GameManager:
+        explicit = (
+            request.args.get("room")
+            or request.headers.get("X-Room-Code")
+            or session.get("host_room_code")
+        )
+        if explicit:
+            found = room_registry.get_by_code(explicit)
+            if found is not None:
+                return found
+        room_registry.register(gm)
+        return gm
 
     setup_lock = threading.Lock()
     oauth_lock = threading.Lock()
@@ -308,7 +449,9 @@ def create_app(
         "redirect_to": None,
     }
     player_oauth_tokens: dict[str, dict[str, Any]] = {}
-    lyrics_cache: dict[str, str | None] = {}
+    lyrics_cache: OrderedDict[str, str | None] = OrderedDict()
+    MAX_LYRICS_CACHE = 500
+    TOKEN_TTL_SECONDS = 6 * 3600
 
     def _clear_host_cache() -> None:
         clear_fn = getattr(sp, "clear_cached_token", None)
@@ -579,7 +722,19 @@ def create_app(
     @app.route("/host")
     def host_setup():
         saved_players = store.load()
-        room_code = gm.ensure_lobby()
+        force_new = request.args.get("new", "").lower() in {"1", "true", "yes"}
+        session_code = session.get("host_room_code")
+        if force_new:
+            target_gm = room_registry.create_room()
+        elif session_code and room_registry.get_by_code(session_code) is not None:
+            target_gm = room_registry.get_by_code(session_code)  # type: ignore[assignment]
+        elif gm.game_started and session_code != gm.room_code:
+            target_gm = room_registry.create_room()
+        else:
+            target_gm = gm
+        room_code = target_gm.ensure_lobby()
+        room_registry.register(target_gm)
+        session["host_room_code"] = room_code
         join_url = f"{request.host_url.rstrip('/')}/join/{room_code}"
         return render_template(
             "index.html",
@@ -587,7 +742,7 @@ def create_app(
             default_songs_per_player=DEFAULT_SONGS_PER_PLAYER,
             room_code=room_code,
             join_url=join_url,
-            lobby_players=gm.get_lobby_players_public(),
+            lobby_players=target_gm.get_lobby_players_public(),
         )
 
     @app.route("/setup", methods=["POST"])
@@ -881,11 +1036,17 @@ def create_app(
             return redirect(f"{next_url}?auth_error=token_failed")
 
         oauth_id = session.get("spotify_oauth_id") or secrets.token_urlsafe(24)
+        now_ts = time.time()
         with oauth_lock:
+            # Prune expired player OAuth tokens to prevent unbounded memory growth
+            for old_id, rec in list(player_oauth_tokens.items()):
+                if (now_ts - float(rec.get("updated_at") or 0)) > TOKEN_TTL_SECONDS:
+                    del player_oauth_tokens[old_id]
             player_oauth_tokens[oauth_id] = {
                 "token_info": token_info,
                 "redirect_uri": redirect_uri,
                 "display_name": None,
+                "updated_at": now_ts,
             }
         session["spotify_oauth_id"] = oauth_id
         return redirect(next_url)
@@ -958,21 +1119,24 @@ def create_app(
 
     @app.route("/api/lobby/state")
     def api_lobby_state():
-        room_code = gm.room_code or gm.ensure_lobby()
+        target_gm = _resolve_host_game()
+        room_code = target_gm.room_code or target_gm.ensure_lobby()
+        room_registry.register(target_gm)
         join_url = f"{request.host_url.rstrip('/')}/join/{room_code}"
         return jsonify(
             {
                 "room_code": room_code,
                 "join_url": join_url,
-                "game_started": gm.game_started,
-                "lobby_players": gm.get_lobby_players_public(),
+                "game_started": target_gm.game_started,
+                "lobby_players": target_gm.get_lobby_players_public(),
             }
         )
 
     @app.route("/api/lobby/player/<path:player_name>", methods=["DELETE"])
     def api_lobby_remove_player(player_name: str):
-        removed = gm.remove_lobby_player(player_name)
-        return jsonify({"removed": removed, "lobby_players": gm.get_lobby_players_public()})
+        target_gm = _resolve_host_game()
+        removed = target_gm.remove_lobby_player(player_name)
+        return jsonify({"removed": removed, "lobby_players": target_gm.get_lobby_players_public()})
 
     @app.route("/api/room/<room_code>/register", methods=["POST"])
     def api_room_register(room_code: str):
@@ -1018,7 +1182,11 @@ def create_app(
         }
         final_label = source_label or default_labels.get(source_type, "Spotify Playlist")
 
-        payload, err = gm.register_lobby_player(
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Room not found."}), 404
+
+        payload, err = target_gm.register_lobby_player(
             room_code,
             name,
             source_type,
@@ -1040,18 +1208,19 @@ def create_app(
 
     @app.route("/game")
     def game():
-        if not gm.has_songs:
+        target_gm = _resolve_host_game()
+        if not target_gm.has_songs:
             return redirect(url_for("host_setup"))
-        join_url = f"{request.host_url.rstrip('/')}/join/{gm.room_code}"
+        join_url = f"{request.host_url.rstrip('/')}/join/{target_gm.room_code}"
         return render_template(
             "game.html",
-            players=gm.player_names,
+            players=target_gm.player_names,
             auto_reveal_seconds=cfg.auto_reveal_seconds,
-            room_code=gm.room_code,
+            room_code=target_gm.room_code,
             join_url=join_url,
-            mode_label=gm.mode_label,
-            guess_owner=gm.guess_owner,
-            guess_song=gm.guess_song,
+            mode_label=target_gm.mode_label,
+            guess_owner=target_gm.guess_owner,
+            guess_song=target_gm.guess_song,
         )
 
     @app.route("/join")
@@ -1061,9 +1230,10 @@ def create_app(
 
     @app.route("/api/qr.svg")
     def api_qr_svg():
-        if not gm.room_code:
+        target_gm = _resolve_host_game()
+        if not target_gm.room_code:
             return jsonify({"error": "No active room"}), 404
-        join_url = f"{request.host_url.rstrip('/')}/join/{gm.room_code}"
+        join_url = f"{request.host_url.rstrip('/')}/join/{target_gm.room_code}"
         qr = segno.make(join_url)
         buf = io.BytesIO()
         qr.save(buf, kind="svg", scale=6, border=2, dark="#121212", light="#ffffff")
@@ -1071,24 +1241,26 @@ def create_app(
 
     @app.route("/api/reveal", methods=["POST"])
     def api_reveal():
-        return jsonify(gm.reveal_round())
+        return jsonify(_resolve_host_game().reveal_round())
 
     @app.route("/api/auto-reveal", methods=["POST"])
     def api_auto_reveal():
         data = request.get_json(silent=True) or {}
         enabled = bool(data.get("enabled", False))
-        return jsonify(gm.set_auto_reveal(enabled))
+        return jsonify(_resolve_host_game().set_auto_reveal(enabled))
 
     @app.route("/api/replay", methods=["POST"])
     def api_replay():
-        payload, err = gm.replay_with_new_songs()
+        target_gm = _resolve_host_game()
+        payload, err = target_gm.replay_with_new_songs()
         if err or payload is None:
             return jsonify({"error": err or "Could not replay game."}), 400
-        supervisor.note_transition()
-        try:
-            _start_current_song_playback()
-        except Exception as exc:
-            logger.debug("Playback start on replay skipped: %s", exc)
+        if target_gm is gm:
+            supervisor.note_transition()
+            try:
+                _start_current_song_playback()
+            except Exception as exc:
+                logger.debug("Playback start on replay skipped: %s", exc)
         return jsonify(payload)
 
     @app.route("/api/track/like", methods=["POST"])
@@ -1137,16 +1309,22 @@ def create_app(
 
     @app.route("/api/lyrics")
     def api_lyrics():
-        song = gm.get_current_song()
+        target_gm = _resolve_host_game()
+        song = target_gm.get_current_song()
         if song is None:
             return jsonify({"error": "No active song."}), 404
-        if not gm.get_host_round_state().get("revealed"):
+        if not target_gm.get_host_round_state().get("revealed"):
             return jsonify({"error": "Lyrics are only available after reveal."}), 403
 
-        if song.uri not in lyrics_cache:
-            lyrics_cache[song.uri] = _fetch_lyrics(song.title, song.artist, song.duration_ms)
+        if song.uri in lyrics_cache:
+            lyrics_cache.move_to_end(song.uri)
+            lyrics = lyrics_cache[song.uri]
+        else:
+            lyrics = _fetch_lyrics(song.title, song.artist, song.duration_ms)
+            lyrics_cache[song.uri] = lyrics
+            while len(lyrics_cache) > MAX_LYRICS_CACHE:
+                lyrics_cache.popitem(last=False)
 
-        lyrics = lyrics_cache[song.uri]
         if not lyrics:
             return jsonify({"error": "No lyrics found for this track."}), 404
 
@@ -1154,7 +1332,8 @@ def create_app(
 
     @app.route("/api/room/<room_code>")
     def api_room_info(room_code: str):
-        info = gm.get_room_info(room_code)
+        target_gm = room_registry.get_by_code(room_code)
+        info = target_gm.get_room_info(room_code) if target_gm is not None else None
         if info is None:
             return jsonify({"error": "Room not found or no active game."}), 404
         return jsonify(info)
@@ -1168,7 +1347,10 @@ def create_app(
             return jsonify({"error": "Invalid 'player' parameter"}), 400
         if existing_token is not None and not isinstance(existing_token, str):
             existing_token = None
-        payload, err = gm.join_player(room_code, player_name.strip(), existing_token)
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Room not found or no active game."}), 400
+        payload, err = target_gm.join_player(room_code, player_name.strip(), existing_token)
         if err:
             status_code = 409 if "already joined" in err else 400
             return jsonify({"error": err}), status_code
@@ -1179,11 +1361,81 @@ def create_app(
         token = request.headers.get("X-Player-Token") or request.args.get("token", "")
         if not token:
             return jsonify({"error": "Missing player token"}), 401
-        payload, err = gm.get_player_state(room_code, token)
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Room not found."}), 404
+        target_gm.check_auto_reveal()
+        etag = f'W/"v{target_gm.state_version}"'
+        if request.headers.get("If-None-Match") == etag:
+            return Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        payload, err = target_gm.get_player_state(room_code, token)
         if err:
             status_code = 404 if "Room not found" in err else 401
             return jsonify({"error": err}), status_code
-        return jsonify(payload)
+        resp = jsonify(payload)
+        resp.headers["ETag"] = f'W/"v{payload.get("state_version", target_gm.state_version)}"'
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    @app.route("/api/room/<room_code>/stream")
+    def api_room_stream(room_code: str):
+        """Server-Sent Events stream pushing room state only when state_version changes."""
+        token = request.headers.get("X-Player-Token") or request.args.get("token", "")
+        if not token:
+            return jsonify({"error": "Missing player token"}), 401
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Room not found."}), 404
+        initial, err = target_gm.get_player_state(room_code, token)
+        if err or initial is None:
+            status_code = 404 if err and "Room not found" in err else 401
+            return jsonify({"error": err or "Session not found."}), status_code
+
+        @stream_with_context
+        def _event_stream():
+            sub_q = target_gm.subscribe()
+            try:
+                last_ver = initial.get("state_version")
+                yield f"event: state\ndata: {json.dumps(initial, separators=(',', ':'))}\n\n"
+                while True:
+                    # Compute smart wait timeout so auto-reveal fires promptly even if idle
+                    rem = initial.get("reveal_remaining_s")
+                    wait_s = 25.0
+                    if isinstance(rem, (int, float)) and rem >= 0:
+                        wait_s = min(wait_s, max(0.5, float(rem) + 0.25))
+                    try:
+                        sub_q.get(timeout=wait_s)
+                        # Coalesce rapid burst notifications
+                        while not sub_q.empty():
+                            try:
+                                sub_q.get_nowait()
+                            except queue.Empty:
+                                break
+                    except queue.Empty:
+                        target_gm.check_auto_reveal()
+
+                    state, state_err = target_gm.get_player_state(room_code, token)
+                    if state_err or state is None:
+                        yield f"event: closed\ndata: {json.dumps({'error': state_err or 'Room closed'})}\n\n"
+                        return
+                    cur_ver = state.get("state_version")
+                    if cur_ver != last_ver:
+                        last_ver = cur_ver
+                        yield f"event: state\ndata: {json.dumps(state, separators=(',', ':'))}\n\n"
+                    else:
+                        yield ": ping\n\n"
+            finally:
+                target_gm.unsubscribe(sub_q)
+
+        return Response(
+            _event_stream(),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.route("/api/room/<room_code>/vote", methods=["POST"])
     def api_room_vote(room_code: str):
@@ -1197,7 +1449,10 @@ def create_app(
             return jsonify({"error": "Invalid 'guess' parameter"}), 400
         if not isinstance(guess_type, str) or guess_type not in {"owner", "song", "artist"}:
             return jsonify({"error": "Invalid 'type' parameter"}), 400
-        payload, err = gm.submit_vote(room_code, token, guess.strip(), guess_type=guess_type)
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Invalid room code."}), 400
+        payload, err = target_gm.submit_vote(room_code, token, guess.strip(), guess_type=guess_type)
         if err:
             status_code = 409 if "already" in err or "closed" in err else 400
             return jsonify({"error": err}), status_code
@@ -1238,7 +1493,13 @@ def create_app(
         supervisor.note_transition()
         return "playing"
 
-    supervisor = PlaybackSupervisor(gm, sp, _start_current_song_playback)
+    supervisor = PlaybackSupervisor(
+        gm,
+        sp,
+        _start_current_song_playback,
+        spotify_poll_interval=6.0 if should_start_supervisor else 0.0,
+        room_registry=room_registry,
+    )
     app.playback_supervisor = supervisor  # type: ignore[attr-defined]
     if should_start_supervisor:
         supervisor.start()
@@ -1252,13 +1513,16 @@ def create_app(
             return jsonify({"error": "Invalid 'round_index' parameter"}), 400
         if not isinstance(token, str) or not token:
             return jsonify({"error": "Missing player token"}), 401
-        payload, err = gm.vote_skip(room_code, token, expected_index=expected_index)
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Invalid room code."}), 400
+        payload, err = target_gm.vote_skip(room_code, token, expected_index=expected_index)
         if err:
             return jsonify({"error": err}), 400
-        if payload and payload.get("skipped"):
+        if payload and payload.get("skipped") and target_gm is gm:
             supervisor.note_transition()
             try:
-                if gm.get_current_song() is not None:
+                if target_gm.get_current_song() is not None:
                     _start_current_song_playback()
                 else:
                     sp.pause_playback()

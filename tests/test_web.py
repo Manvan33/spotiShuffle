@@ -656,6 +656,52 @@ class TestWebApp(unittest.TestCase):
         self.assertFalse(unlike_res.get_json()["liked"])
         self.spotify.remove_saved_track.assert_called_once_with("spotify:track:abc0", token_info=None)
 
+    def test_multi_room_registry_etag_304_and_sse_stream(self) -> None:
+        songs_a = [Song(player="Alice", title="Song A", artist="Art A", uri="spotify:track:a1")]
+        self.game.start_new_game({"Alice": "u1"}, songs_a)
+        room_a = self.game.room_code
+
+        # Create an independent second room via RoomRegistry
+        gm_b = self.app.room_registry.create_room()
+        songs_b = [Song(player="Bob", title="Song B", artist="Art B", uri="spotify:track:b1")]
+        gm_b.start_new_game({"Bob": "u2"}, songs_b)
+        room_b = gm_b.room_code
+        self.assertNotEqual(room_a, room_b)
+
+        # Both rooms are isolated and independently queryable
+        info_a = self.client.get(f"/api/room/{room_a}").get_json()
+        info_b = self.client.get(f"/api/room/{room_b}").get_json()
+        self.assertEqual(info_a["players"], ["Alice"])
+        self.assertEqual(info_b["players"], ["Bob"])
+
+        tok_b = self.client.post(f"/api/room/{room_b}/join", json={"player": "Bob"}).get_json()["token"]
+
+        # ETag / 304 Not Modified on /api/room/<code>/state
+        first_res = self.client.get(
+            f"/api/room/{room_b}/state", headers={"X-Player-Token": tok_b}
+        )
+        self.assertEqual(first_res.status_code, 200)
+        etag = first_res.headers.get("ETag")
+        self.assertTrue(etag)
+        cached_res = self.client.get(
+            f"/api/room/{room_b}/state",
+            headers={"X-Player-Token": tok_b, "If-None-Match": etag},
+        )
+        self.assertEqual(cached_res.status_code, 304)
+
+        # SSE stream returns text/event-stream with X-Accel-Buffering: no and initial state event
+        stream_res = self.client.get(
+            f"/api/room/{room_b}/stream?token={tok_b}",
+            buffered=False,
+        )
+        self.assertEqual(stream_res.status_code, 200)
+        self.assertIn("text/event-stream", stream_res.content_type)
+        self.assertEqual(stream_res.headers.get("X-Accel-Buffering"), "no")
+        first_chunk = next(stream_res.response).decode("utf-8")
+        stream_res.close()
+        self.assertIn("event: state", first_chunk)
+        self.assertIn(f'"room_code":"{room_b}"', first_chunk)
+
 
 if __name__ == "__main__":
     unittest.main()

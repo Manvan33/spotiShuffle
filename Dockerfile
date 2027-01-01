@@ -35,4 +35,4 @@ ENV PATH="/app/.venv/bin:$PATH" \
     SPOTISHUFFLE_SECURE_COOKIES=true
 USER 10001:10001
 EXPOSE 5001
-CMD ["gunicorn", "--workers", "1", "--threads", "8", "--worker-tmp-dir", "/tmp", "--timeout", "120", "--access-logfile", "-", "--error-logfile", "-", "--bind", "0.0.0.0:5001", "app:app"]
+CMD ["gunicorn", "--worker-class", "gevent", "--worker-connections", "2000", "--workers", "1", "--worker-tmp-dir", "/tmp", "--timeout", "120", "--error-logfile", "-", "--bind", "0.0.0.0:5001", "app:app"]

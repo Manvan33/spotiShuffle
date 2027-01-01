@@ -609,6 +609,33 @@ class TestGameManager(unittest.TestCase):
         self.assertGreater(final_st["my_score"], 0)
         self.assertGreater(final_st["leaderboard"][0]["score"], 0)
 
+    def test_all_voted_shortens_reveal_countdown_to_10s_only_if_above_10s(self) -> None:
+        now = [100.0]
+        gm = GameManager(rng=random.Random(3), clock=lambda: now[0], scoring_window_seconds=30.0)
+        songs = [
+            Song(player="Alice", title="T1", artist="A1", uri="spotify:track:1"),
+            Song(player="Bob", title="T2", artist="A2", uri="spotify:track:2"),
+        ]
+        gm.start_new_game({"Alice": "u1", "Bob": "u2"}, songs, guess_owner=True, guess_song=False)
+        alice_tok = gm.join_player(gm.room_code, "Alice")[0]["token"]
+        bob_tok = gm.join_player(gm.room_code, "Bob")[0]["token"]
+
+        # After 5s (25s left): only Alice votes -> stays at 25s
+        now[0] = 105.0
+        gm.submit_vote(gm.room_code, alice_tok, "Alice", guess_type="owner")
+        self.assertEqual(gm.get_host_round_state()["reveal_remaining_s"], 25)
+
+        # Bob votes at 105s (all voted, 25s > 10s) -> shortened to 10s
+        gm.submit_vote(gm.room_code, bob_tok, "Alice", guess_type="owner")
+        self.assertEqual(gm.get_host_round_state()["reveal_remaining_s"], 10)
+
+        # Round 2: if <= 10s remain (e.g. 6s left), all voting must NOT extend it back to 10s
+        gm.advance()
+        now[0] = 129.0  # 24s elapsed -> 6s remaining
+        gm.submit_vote(gm.room_code, alice_tok, "Bob", guess_type="owner")
+        gm.submit_vote(gm.room_code, bob_tok, "Bob", guess_type="owner")
+        self.assertEqual(gm.get_host_round_state()["reveal_remaining_s"], 6)
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

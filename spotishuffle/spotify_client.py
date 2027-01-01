@@ -314,7 +314,12 @@ class SpotifyService:
 
         album = track.get("album") or {}
         images = album.get("images") or []
-        image_url = images[0].get("url") if images else None
+        # Prefer medium ~300x300 cover art (4x lighter than 640x640 on mobile)
+        image_url = None
+        if len(images) >= 2 and images[1].get("url"):
+            image_url = images[1].get("url")
+        elif images:
+            image_url = images[0].get("url")
 
         return Song(
             player=player,
