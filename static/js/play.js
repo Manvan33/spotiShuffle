@@ -1,14 +1,15 @@
 (() => {
     const { t, icon, formatNumber, onChange } = window.SpotiI18n;
-
-    const PLACEHOLDER_ART =
-        "data:image/svg+xml;utf8," +
-        encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 300 300">' +
-                '<rect width="300" height="300" fill="#181818"/>' +
-                '<text x="50%" y="50%" fill="#535353" font-family="sans-serif" font-size="24" text-anchor="middle" dy=".35em">No Cover</text>' +
-                "</svg>"
-        );
+    const {
+        PLACEHOLDER_ART,
+        buildOutcomeIcons,
+        syncLikeButton,
+        toggleLikeTrack,
+        renderEndStats,
+        renderEndTracklist,
+        populateSpotifyPlaylists,
+        resolveSourceLabel,
+    } = window.SpotiUI;
 
     const STORAGE_KEY = "songsroulette_player_session";
 
@@ -48,7 +49,6 @@
     let revealPhaseTimers = [];
     let seenUnrevealedRoundIndex = null;
     let scoreCounterRaf = null;
-    const likedTrackUris = new Set();
 
     function clearRevealSequence() {
         revealPhaseTimers.forEach(clearTimeout);
@@ -278,12 +278,6 @@
         return options.map((raw, idx) => (counts.get(shortened[idx]) > 1 ? raw : shortened[idx]));
     }
 
-    function spotifyTrackUrl(uri) {
-        if (!uri || typeof uri !== "string") return null;
-        const m = uri.match(/^spotify:track:([A-Za-z0-9]+)$/);
-        return m ? `https://open.spotify.com/track/${m[1]}` : null;
-    }
-
     const els = {
         ambientBackdrop: document.getElementById("ambient-backdrop"),
         errorBanner: document.getElementById("player-error"),
@@ -309,7 +303,6 @@
         lobbyPlaylistPicker: document.getElementById("lobby-playlist-picker"),
         lobbyPlaylistSelect: document.getElementById("lobby-playlist-select"),
         lobbySpotifyGenNote: document.getElementById("lobby-spotify-gen-note"),
-        lobbyUrlPicker: document.getElementById("lobby-url-picker"),
         lobbyUrlInput: document.getElementById("lobby-url-input"),
         btnLobbySubmit: document.getElementById("btn-lobby-submit"),
         waitingMySource: document.getElementById("waiting-my-source"),
@@ -583,22 +576,7 @@
             els.lobbyNameInput.value = profile.display_name;
         }
 
-        if (els.lobbyPlaylistSelect) {
-            els.lobbyPlaylistSelect.innerHTML = "";
-            const placeholder = document.createElement("option");
-            placeholder.value = "";
-            placeholder.textContent = t("lobby.select_playlist");
-            els.lobbyPlaylistSelect.appendChild(placeholder);
-
-            for (const pl of spotifyPlaylists) {
-                const opt = document.createElement("option");
-                opt.value = pl.id;
-                opt.textContent = `${pl.name} (${pl.tracks_total})`;
-                opt.dataset.playlistName = pl.name;
-                opt.dataset.spotifyGenerated = pl.is_spotify_generated ? "true" : "false";
-                els.lobbyPlaylistSelect.appendChild(opt);
-            }
-        }
+        populateSpotifyPlaylists(els.lobbyPlaylistSelect, spotifyPlaylists);
 
         selectLobbyMethod(spotifyConnected ? "spotify" : selectedLobbyMethod);
     }
@@ -701,27 +679,11 @@
             const right = document.createElement("span");
             right.className = "score-right";
 
-            const iconEntries = [];
-            if (typeof entry.song_correct === "boolean") {
-                iconEntries.push(["music", t("play.chip_title"), entry.song_correct]);
-            }
-            if (typeof entry.artist_correct === "boolean") {
-                iconEntries.push(["mic", t("play.chip_artist"), entry.artist_correct]);
-            }
-            if (typeof entry.owner_correct === "boolean") {
-                iconEntries.push(["user", t("play.chip_owner"), entry.owner_correct]);
-            }
-            if (iconEntries.length > 0) {
+            const outcomeIcons = buildOutcomeIcons(entry);
+            if (outcomeIcons) {
                 const iconsWrap = document.createElement("span");
                 iconsWrap.className = "lb-icons";
-                for (const [icoName, label, isOk] of iconEntries) {
-                    const badge = document.createElement("span");
-                    badge.className = `lb-icon ${isOk ? "ok" : "miss"}`;
-                    badge.title = label;
-                    badge.setAttribute("aria-label", `${label}: ${isOk ? "OK" : "X"}`);
-                    badge.innerHTML = icon(icoName);
-                    iconsWrap.appendChild(badge);
-                }
+                outcomeIcons.forEach((badge) => iconsWrap.appendChild(badge));
                 right.appendChild(iconsWrap);
             }
 
@@ -747,204 +709,6 @@
             row.append(left, right);
             container.appendChild(row);
         }
-    }
-
-    function renderEndStats(container, stats) {
-        if (!container) return;
-        container.innerHTML = "";
-        if (!stats || (!stats.rounds_played && (!stats.awards || stats.awards.length === 0))) {
-            container.hidden = true;
-            return;
-        }
-
-        const heading = document.createElement("h3");
-        heading.className = "end-stats-heading";
-        heading.textContent = t("stats.title");
-        container.appendChild(heading);
-
-        const summary = document.createElement("div");
-        summary.className = "stats-summary-bar";
-        const metrics = [
-            [String(stats.rounds_played || 0), t("stats.rounds")],
-            [String(stats.total_votes || 0), t("stats.votes")],
-            [`${stats.overall_accuracy_pct || 0}%`, t("stats.accuracy")],
-        ];
-        for (const [val, label] of metrics) {
-            const pill = document.createElement("div");
-            pill.className = "stats-metric-pill";
-            const strong = document.createElement("strong");
-            strong.textContent = val;
-            const span = document.createElement("span");
-            span.textContent = label;
-            pill.append(strong, span);
-            summary.appendChild(pill);
-        }
-        container.appendChild(summary);
-
-        const awards = Array.isArray(stats.awards) ? stats.awards : [];
-        if (awards.length > 0) {
-            const grid = document.createElement("div");
-            grid.className = "awards-grid";
-            awards.forEach((award, idx) => {
-                const card = document.createElement("div");
-                card.className = "award-card";
-                card.style.setProperty("--award-idx", String(idx));
-
-                const icoWrap = document.createElement("div");
-                icoWrap.className = "award-icon";
-                icoWrap.innerHTML = icon(award.icon || "music");
-
-                const body = document.createElement("div");
-                body.className = "award-body";
-
-                const titleEl = document.createElement("div");
-                titleEl.className = "award-title";
-                titleEl.textContent = t(`stats.${award.id}.title`);
-
-                const winnerEl = document.createElement("div");
-                winnerEl.className = "award-winner";
-                winnerEl.textContent = award.player || "";
-
-                const descEl = document.createElement("div");
-                descEl.className = "award-desc";
-                descEl.textContent = t(`stats.${award.id}.desc`, award.vars || {});
-
-                body.append(titleEl, winnerEl, descEl);
-                card.append(icoWrap, body);
-                grid.appendChild(card);
-            });
-            container.appendChild(grid);
-        }
-
-        container.hidden = false;
-    }
-
-    function syncLikeButtonState(btn, uri) {
-        if (!btn) return;
-        const isLiked = Boolean(uri && likedTrackUris.has(uri));
-        btn.classList.toggle("liked", isLiked);
-        btn.setAttribute("aria-pressed", String(isLiked));
-        btn.title = isLiked ? t("play.liked_track") : t("play.like_track");
-        btn.setAttribute("aria-label", btn.title);
-        btn.innerHTML = icon(isLiked ? "heartFilled" : "heart");
-        if (uri) btn.dataset.likeUri = uri;
-    }
-
-    async function toggleLikeTrack(uri, triggerBtn) {
-        if (!uri) return;
-        const nextLiked = !likedTrackUris.has(uri);
-        if (triggerBtn) triggerBtn.disabled = true;
-        clearError();
-        try {
-            const res = await fetch("/api/track/like", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ uri, liked: nextLiked, as_host: isHostMode }),
-            });
-            const data = await res.json();
-            if (!res.ok) {
-                if (data.needs_reconnect) {
-                    showError(t("play.like_need_reconnect"));
-                } else if (data.needs_spotify) {
-                    showError(t("play.like_need_spotify"));
-                } else {
-                    showError(data.error || "Could not like track.");
-                }
-                return;
-            }
-            if (data.liked) {
-                likedTrackUris.add(uri);
-            } else {
-                likedTrackUris.delete(uri);
-            }
-            document.querySelectorAll(`[data-like-uri="${CSS.escape(uri)}"]`).forEach((b) => {
-                syncLikeButtonState(b, uri);
-            });
-            if (els.btnLikeTrack && lastState?.uri === uri) {
-                syncLikeButtonState(els.btnLikeTrack, uri);
-            }
-        } catch (err) {
-            console.error("Like track error:", err);
-            showError("Network error while liking track.");
-        } finally {
-            if (triggerBtn) triggerBtn.disabled = false;
-        }
-    }
-
-    function renderEndTracklist(container, tracklist) {
-        if (!container) return;
-        container.innerHTML = "";
-        if (!Array.isArray(tracklist) || tracklist.length === 0) {
-            container.hidden = true;
-            return;
-        }
-
-        const heading = document.createElement("h3");
-        heading.className = "end-stats-heading";
-        heading.textContent = t("play.tracklist_title", { n: tracklist.length });
-        container.appendChild(heading);
-
-        const list = document.createElement("div");
-        list.className = "tracklist-list";
-
-        for (const item of tracklist) {
-            const row = document.createElement("div");
-            row.className = "tracklist-row";
-
-            const idxEl = document.createElement("span");
-            idxEl.className = "tracklist-index";
-            idxEl.textContent = String(item.index ?? "");
-
-            const cover = document.createElement("img");
-            cover.className = "tracklist-cover";
-            cover.src = item.image || PLACEHOLDER_ART;
-            cover.alt = "";
-            cover.loading = "lazy";
-
-            const info = document.createElement("div");
-            info.className = "tracklist-info";
-
-            const url = spotifyTrackUrl(item.uri);
-            const titleEl = document.createElement(url ? "a" : "div");
-            titleEl.className = "tracklist-title";
-            titleEl.textContent = item.title || "";
-            if (url) {
-                titleEl.href = url;
-                titleEl.target = "_blank";
-                titleEl.rel = "noopener noreferrer";
-            }
-
-            const artistEl = document.createElement("div");
-            artistEl.className = "tracklist-artist";
-            artistEl.textContent = item.artist || "";
-
-            info.append(titleEl, artistEl);
-
-            const right = document.createElement("div");
-            right.className = "tracklist-right";
-
-            if (item.owner) {
-                const ownerPill = document.createElement("span");
-                ownerPill.className = "tracklist-owner";
-                ownerPill.textContent = item.owner;
-                right.appendChild(ownerPill);
-            }
-
-            if (item.uri) {
-                const likeBtn = document.createElement("button");
-                likeBtn.type = "button";
-                likeBtn.className = "secondary like-track-btn tracklist-like-btn icon-btn";
-                syncLikeButtonState(likeBtn, item.uri);
-                likeBtn.addEventListener("click", () => toggleLikeTrack(item.uri, likeBtn));
-                right.appendChild(likeBtn);
-            }
-
-            row.append(idxEl, cover, info, right);
-            list.appendChild(row);
-        }
-
-        container.appendChild(list);
-        container.hidden = false;
     }
 
     function renderSummaryChips(state, showSongChoice, showArtistChoice) {
@@ -1191,7 +955,10 @@
                 lastFinishedKey = finKey;
                 renderLeaderboard(els.pFinalLeaderboard, state.leaderboard || []);
                 renderEndStats(els.pFinalStats, state.stats);
-                renderEndTracklist(els.pFinalTracklist, state.tracklist || []);
+                renderEndTracklist(els.pFinalTracklist, state.tracklist || [], {
+                    asHost: isHostMode,
+                    onError: showError,
+                });
             }
             if (els.btnReplaySame) {
                 els.btnReplaySame.hidden = !(isHostMode && state.can_replay);
@@ -1242,10 +1009,7 @@
             choicesExpandedAfterReveal = false;
             resetRenderCaches();
             clearRevealSequence();
-            els.pAlbumArt.classList.remove("art-revealed");
-            els.pTrackHeader.classList.remove("reveal-animate");
             els.pRevealBanner.classList.remove("reveal-flash");
-            els.pLeaderboardBox.classList.remove("lb-reveal-in");
             stopTrackProgress();
             els.lyricsModal.hidden = true;
             els.pLyricsBox.textContent = "";
@@ -1488,7 +1252,7 @@
             const showLike = Boolean(isFinalRevealed && state.uri);
             els.btnLikeTrack.hidden = !showLike;
             if (showLike) {
-                syncLikeButtonState(els.btnLikeTrack, state.uri);
+                syncLikeButton(els.btnLikeTrack, state.uri);
             }
         }
 
@@ -1712,7 +1476,11 @@
 
     els.btnLikeTrack?.addEventListener("click", () => {
         if (lastState && lastState.uri) {
-            toggleLikeTrack(lastState.uri, els.btnLikeTrack);
+            clearError();
+            toggleLikeTrack(lastState.uri, els.btnLikeTrack, {
+                asHost: isHostMode,
+                onError: showError,
+            });
         }
     });
 
@@ -1841,13 +1609,7 @@
             }
             sourceLabel = opt.dataset.playlistName || "Spotify Playlist";
         } else {
-            const labelMap = {
-                liked_songs: t("lobby.src_liked"),
-                top_short: t("lobby.src_top_short"),
-                top_medium: t("lobby.src_top_medium"),
-                top_long: t("lobby.src_top_long"),
-            };
-            sourceLabel = labelMap[selectedLobbySource] || selectedLobbySource;
+            sourceLabel = resolveSourceLabel(selectedLobbySource);
         }
 
         try {

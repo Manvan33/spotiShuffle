@@ -140,21 +140,6 @@ button.secondary:hover:not(:disabled) {
     background-color: var(--secondary-hover);
 }
 
-button.danger-icon {
-    background-color: transparent;
-    border: 1px solid var(--danger);
-    color: var(--danger);
-    padding: 8px 13px;
-    border-radius: 6px;
-    flex-shrink: 0;
-}
-
-button.danger-icon:hover:not(:disabled) {
-    background-color: var(--danger);
-    color: var(--text);
-    transform: none;
-}
-
 button.active {
     background-color: var(--accent);
     color: var(--text);
@@ -167,13 +152,6 @@ button.active {
     gap: 10px;
     margin-bottom: 10px;
     align-items: center;
-}
-
-.setup-actions {
-    display: flex;
-    gap: 12px;
-    margin-top: 16px;
-    flex-wrap: wrap;
 }
 
 #loading-overlay {
@@ -833,20 +811,37 @@ body.player-page {
 }
 
 .reveal-banner {
-    margin-top: 16px;
-    padding: 14px;
+    position: relative;
+    overflow: hidden;
+    margin: 0 0 12px;
+    padding: 12px;
     border-radius: 10px;
     text-align: center;
+    animation: popIn 0.25s ease;
+}
+
+@keyframes popIn {
+    from {
+        opacity: 0;
+        transform: scale(0.96);
+    }
+    to {
+        opacity: 1;
+        transform: scale(1);
+    }
 }
 
 .reveal-banner.correct {
-    background-color: rgba(29, 185, 84, 0.2);
-    border: 1px solid var(--accent);
+    background: linear-gradient(135deg, rgba(29, 185, 84, 0.26) 0%, rgba(16, 185, 129, 0.12) 100%);
+    border: 1px solid rgba(74, 222, 128, 0.6);
+    box-shadow: 0 8px 28px rgba(29, 185, 84, 0.22);
+    animation: choicePop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .reveal-banner.wrong {
     background-color: rgba(255, 85, 85, 0.18);
     border: 1px solid var(--danger);
+    animation: subtleShake 0.4s ease;
 }
 
 .reveal-banner.neutral {
@@ -857,12 +852,6 @@ body.player-page {
 .reveal-headline {
     font-size: 1.2rem;
     font-weight: 800;
-}
-
-.reveal-sub {
-    margin-top: 4px;
-    font-size: 0.9rem;
-    color: var(--text-muted);
 }
 
 .mobile-leaderboard {
@@ -876,10 +865,6 @@ body.player-page {
 }
 
 /* Game Mode Selector (Setup Page) */
-.mode-selector {
-    margin-top: 18px;
-}
-
 .mode-options {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -921,61 +906,8 @@ body.player-page {
     font-size: 0.84rem;
 }
 
-.song-mode-panel[hidden] {
-    display: none;
-}
-
-.song-mode-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 8px;
-}
-
-.sub-mode-option {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 9px 12px;
-    background-color: var(--surface-dark);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    cursor: pointer;
-    font-size: 0.9rem;
-}
-
-.sub-mode-option:has(input:checked) {
-    border-color: var(--accent);
-    background-color: rgba(29, 185, 84, 0.14);
-}
-
-.sub-mode-option input[type="radio"] {
-    flex: 0 0 auto;
-    accent-color: var(--accent);
-}
-
-/* Mobile Song Guess Form */
 .guess-block {
     margin-bottom: 16px;
-}
-
-.song-guess-form {
-    display: flex;
-    gap: 8px;
-}
-
-.song-guess-form button {
-    flex-shrink: 0;
-    padding: 10px 18px;
-}
-
-.skip-action {
-    margin-top: 14px;
-}
-
-.skip-btn {
-    width: 100%;
-    padding: 10px 16px;
-    font-size: 0.92rem;
 }
 
 .reveal-countdown {
@@ -1023,6 +955,10 @@ body.player-page {
 /* Lyrics Box */
 .lyrics-actions {
     margin-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
 }
 
 .lyrics-btn {
@@ -1309,25 +1245,7 @@ body.player-page.has-bottom-bar {
     color: #ffffff;
 }
 
-/* Reveal Summary Chips & Pop Animation */
-.reveal-banner {
-    margin-top: 0;
-    margin-bottom: 12px;
-    padding: 12px;
-    animation: popIn 0.25s ease;
-}
-
-@keyframes popIn {
-    from {
-        opacity: 0;
-        transform: scale(0.96);
-    }
-    to {
-        opacity: 1;
-        transform: scale(1);
-    }
-}
-
+/* Reveal Summary Chips */
 .summary-chips {
     display: flex;
     flex-wrap: wrap;
@@ -1775,14 +1693,6 @@ body.setup-page {
     flex-shrink: 0;
 }
 
-.setup-page .input-name {
-    flex: 0 0 175px;
-}
-
-.setup-page .input-link {
-    flex: 1 1 auto;
-}
-
 .icon-remove-btn {
     width: 36px;
     height: 36px;
@@ -1804,33 +1714,9 @@ body.setup-page {
     transform: none;
 }
 
-.add-player-btn {
-    margin-top: 12px;
-    width: 100%;
-    padding: 10px 14px;
-    border-radius: 10px;
-    background-color: transparent;
-    border: 1px dashed var(--border);
-    color: var(--text-muted);
-    font-size: 0.9rem;
-    font-weight: 600;
-}
-
-.add-player-btn:hover:not(:disabled) {
-    background-color: rgba(255, 255, 255, 0.04);
-    border-color: var(--accent);
-    color: var(--text);
-    transform: none;
-}
-
 .setup-hint {
     margin: 0 0 12px;
     font-size: 0.88rem;
-}
-
-.setup-sub-hint {
-    margin: 14px 0 8px;
-    font-size: 0.85rem;
 }
 
 .setup-page .mode-option {
@@ -2002,10 +1888,6 @@ body.setup-page {
 @media (max-width: 640px) {
     .setup-page .player-row {
         flex-wrap: nowrap;
-    }
-
-    .setup-page .input-name {
-        flex: 0 0 115px;
     }
 
     .player-row-num {
@@ -2265,19 +2147,6 @@ body.host-play-mode.admin-open #p-bottom-bar {
 }
 
 /* ===== Pre-Game Lobby & Per-Player Spotify OAuth ===== */
-.lobby-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 18px;
-    align-items: start;
-}
-
-.lobby-qr-box {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-}
-
 .lobby-qr-meta {
     display: flex;
     flex-direction: column;
@@ -2290,14 +2159,6 @@ body.host-play-mode.admin-open #p-bottom-bar {
     margin: 0;
     font-size: 0.84rem;
     line-height: 1.4;
-}
-
-.lobby-joined-box {
-    background-color: var(--surface-dark);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px;
-    min-height: 112px;
 }
 
 .lobby-players-list {
@@ -2678,10 +2539,6 @@ body.host-play-mode.admin-open #p-bottom-bar {
     box-shadow: none;
 }
 
-.source-chip.locked-source {
-    opacity: 0.4;
-}
-
 .lobby-select {
     width: 100%;
     padding: 10px 12px;
@@ -2698,28 +2555,6 @@ body.host-play-mode.admin-open #p-bottom-bar {
     color: #fde68a;
 }
 
-.waiting-pulse {
-    width: 14px;
-    height: 14px;
-    margin: 4px auto 12px;
-    border-radius: 50%;
-    background-color: var(--accent);
-    box-shadow: 0 0 0 0 rgba(29, 185, 84, 0.6);
-    animation: pulseRing 1.8s infinite;
-}
-
-@keyframes pulseRing {
-    0% {
-        box-shadow: 0 0 0 0 rgba(29, 185, 84, 0.65);
-    }
-    70% {
-        box-shadow: 0 0 0 12px rgba(29, 185, 84, 0);
-    }
-    100% {
-        box-shadow: 0 0 0 0 rgba(29, 185, 84, 0);
-    }
-}
-
 .waiting-source-pill {
     display: inline-flex;
     align-items: center;
@@ -2734,12 +2569,6 @@ body.host-play-mode.admin-open #p-bottom-bar {
 
 .waiting-source-pill strong {
     color: var(--accent);
-}
-
-@media (max-width: 700px) {
-    .lobby-grid {
-        grid-template-columns: 1fr;
-    }
 }
 
 /* ===== Landing Page ===== */
@@ -3330,30 +3159,6 @@ input:focus,
     }
 }
 
-/* Reveal Banner & Summary Chips */
-.reveal-banner.correct {
-    background: linear-gradient(135deg, rgba(29, 185, 84, 0.26) 0%, rgba(16, 185, 129, 0.12) 100%);
-    border-color: rgba(74, 222, 128, 0.6);
-    box-shadow: 0 8px 28px rgba(29, 185, 84, 0.22);
-    animation: choicePop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-
-.reveal-banner.wrong {
-    animation: subtleShake 0.4s ease;
-}
-
-.summary-chip {
-    animation: chipPop 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.summary-chip:nth-child(2) {
-    animation-delay: 0.06s;
-}
-
-.summary-chip:nth-child(3) {
-    animation-delay: 0.12s;
-}
-
 /* Sticky Bottom Bar Entrance */
 .sticky-bottom-bar:not([hidden]) {
     background: rgba(20, 22, 27, 0.88);
@@ -3469,10 +3274,6 @@ input:focus,
     margin-left: auto;
 }
 
-.track-header.reveal-animate .track-header-like-btn {
-    animation: chipPopIn 0.48s cubic-bezier(0.34, 1.56, 0.64, 1) 0.95s both;
-}
-
 .like-track-btn:hover:not(:disabled) {
     color: #f43f5e;
     border-color: rgba(244, 63, 94, 0.45);
@@ -3495,13 +3296,6 @@ input:focus,
     100% {
         transform: scale(1);
     }
-}
-
-.lyrics-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 8px;
 }
 
 .end-actions-stack {
@@ -3633,7 +3427,7 @@ a.tracklist-title:hover {
     }
 }
 
-/* Brief Round Transition Loading Box (anti-misclick on skip + slide-left feel) */
+/* Brief Round Transition Loading Box (anti-misclick on skip) */
 .round-loading-box {
     display: flex;
     flex-direction: column;
@@ -3648,28 +3442,8 @@ a.tracklist-title:hover {
     text-align: center;
 }
 
-.round-loading-box.slide-left-enter {
-    animation: slideInFromRight 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.track-header.slide-left-enter,
-#p-grids-wrapper.slide-left-enter {
-    animation: slideInFromRight 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes slideInFromRight {
-    0% {
-        opacity: 0;
-        transform: translateX(48px) scale(0.97);
-    }
-    100% {
-        opacity: 1;
-        transform: translateX(0) scale(1);
-    }
-}
-
 .play-screen-pulse {
-    animation: cardRevealPulse 0.85s cubic-bezier(0.22, 1, 0.36, 1) 0.9s both;
+    animation: cardRevealPulse 0.85s cubic-bezier(0.22, 1, 0.36, 1) 0.05s both;
 }
 
 @keyframes cardRevealPulse {
@@ -3710,7 +3484,7 @@ a.tracklist-title:hover {
 }
 
 .round-loading-fill.animate {
-    animation: roundLoadFill 1.5s linear forwards;
+    animation: roundLoadFill 1.12s linear forwards;
 }
 
 @keyframes roundLoadFill {
@@ -3756,24 +3530,7 @@ a.tracklist-title:hover {
     font-variant-numeric: tabular-nums;
 }
 
-/* Upgraded Reveal Animations (Suspenseful + Explosive Choreography) */
-.track-header.reveal-animate {
-    position: relative;
-    overflow: visible;
-}
-
-.track-header.reveal-animate::before {
-    content: "";
-    position: absolute;
-    inset: -3px;
-    border-radius: 13px;
-    border: 2px solid rgba(29, 185, 84, 0.85);
-    box-shadow: 0 0 24px rgba(29, 185, 84, 0.55);
-    opacity: 0;
-    pointer-events: none;
-    animation: revealShockwave 0.9s cubic-bezier(0.16, 1, 0.3, 1) 0.18s both;
-}
-
+/* Reveal Keyframes & Banner Choreography */
 @keyframes revealShockwave {
     0% {
         opacity: 0.95;
@@ -3787,49 +3544,6 @@ a.tracklist-title:hover {
         opacity: 0;
         transform: scale(1.14);
     }
-}
-
-.mobile-art.art-revealed {
-    animation: artRevealEpic 1.05s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes artRevealEpic {
-    0% {
-        opacity: 0.15;
-        transform: perspective(650px) rotateY(-46deg) scale(0.66);
-        filter: blur(22px) brightness(1.55);
-        box-shadow: 0 0 0 0 rgba(29, 185, 84, 0.9);
-    }
-    30% {
-        opacity: 0.9;
-        transform: perspective(650px) rotateY(-14deg) scale(0.9);
-        filter: blur(8px) brightness(1.3);
-        box-shadow: 0 0 0 10px rgba(29, 185, 84, 0.42);
-    }
-    68% {
-        opacity: 1;
-        transform: perspective(650px) rotateY(6deg) scale(1.16);
-        filter: blur(0) brightness(1.18);
-        box-shadow: 0 0 0 22px rgba(29, 185, 84, 0), 0 0 28px rgba(29, 185, 84, 0.5), 0 14px 32px rgba(0, 0, 0, 0.6);
-    }
-    100% {
-        opacity: 1;
-        transform: perspective(650px) rotateY(0deg) scale(1);
-        filter: blur(0) brightness(1);
-        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
-    }
-}
-
-.track-header.reveal-animate .mobile-title {
-    animation: revealSlideUp 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.32s both;
-}
-
-.track-header.reveal-animate .mobile-artist {
-    animation: revealSlideUp 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.54s both;
-}
-
-.track-header.reveal-animate .mobile-owner {
-    animation: ownerRevealPop 0.62s cubic-bezier(0.34, 1.56, 0.64, 1) 0.8s both;
 }
 
 @keyframes ownerRevealPop {
@@ -3856,11 +3570,6 @@ a.tracklist-title:hover {
         opacity: 1;
         transform: translateY(0);
     }
-}
-
-.reveal-banner {
-    position: relative;
-    overflow: hidden;
 }
 
 .reveal-banner.reveal-flash {
@@ -3925,10 +3634,6 @@ a.tracklist-title:hover {
         opacity: 1;
         transform: translateY(0) scale(1);
     }
-}
-
-.mobile-leaderboard.lb-reveal-in {
-    animation: revealSlideUp 0.6s cubic-bezier(0.22, 1, 0.36, 1) 1.48s both;
 }
 
 .room-not-found-cta {
@@ -4145,10 +3850,6 @@ a.tracklist-title:hover {
 
 #play-screen.deck-flip-in .track-progress-bar {
     animation: revealSlideUp 0.4s cubic-bezier(0.22, 1, 0.36, 1) 0.1s both;
-}
-
-.round-loading-fill.animate {
-    animation: roundLoadFill 1.12s linear forwards;
 }
 
 /* Mobile / Low-End GPU Performance Mode (avoid costly backdrop-filter repaints during 3D flips) */

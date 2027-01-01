@@ -702,6 +702,72 @@ class TestWebApp(unittest.TestCase):
         self.assertIn("event: state", first_chunk)
         self.assertIn(f'"room_code":"{room_b}"', first_chunk)
 
+    def test_multi_room_host_routes_are_isolated(self) -> None:
+        import time
+
+        # Room 1 on client A (default game)
+        songs_a = [
+            Song(player="Alice", title="Alpha 1", artist="Art A", uri="spotify:track:alpha1"),
+            Song(player="Alice", title="Alpha 2", artist="Art A", uri="spotify:track:alpha2"),
+        ]
+        self.game.start_new_game({"Alice": "u1"}, songs_a)
+        room_a = self.game.room_code
+
+        # Room 2 on client B via GET /host?new=1
+        client_b = self.app.test_client()
+        self.assertEqual(client_b.get("/host?new=1").status_code, 200)
+        lobby_b = client_b.get("/api/lobby/state").get_json()
+        room_b = lobby_b["room_code"]
+        self.assertNotEqual(room_a, room_b)
+
+        reg_b = client_b.post(
+            f"/api/room/{room_b}/register",
+            json={
+                "name": "Bob",
+                "source_type": "playlist_url",
+                "source_value": "https://open.spotify.com/playlist/bob",
+            },
+        )
+        self.assertEqual(reg_b.status_code, 200)
+
+        self.spotify.fetch_playlist_songs.return_value = [
+            Song(player="Bob", title="Beta 1", artist="Art B", uri="spotify:track:beta1"),
+            Song(player="Bob", title="Beta 2", artist="Art B", uri="spotify:track:beta2"),
+        ]
+        start_b = client_b.post("/api/setup/start", json={"players": []})
+        self.assertEqual(start_b.status_code, 202)
+        for _ in range(50):
+            prog = client_b.get("/api/setup/progress").get_json()
+            if prog["status"] in {"done", "error"}:
+                break
+            time.sleep(0.02)
+        self.assertEqual(prog["status"], "done")
+
+        # Client A progress remains idle while client B finished
+        prog_a = self.client.get("/api/setup/progress").get_json()
+        self.assertEqual(prog_a["status"], "idle")
+
+        # /api/current, /api/status, /api/score, /api/next stay isolated per room
+        cur_a = self.client.get("/api/current").get_json()
+        cur_b = client_b.get("/api/current").get_json()
+        self.assertEqual(cur_a["room_code"], room_a)
+        self.assertEqual(cur_b["room_code"], room_b)
+        self.assertEqual(cur_a["player"], "Alice")
+        self.assertEqual(cur_b["player"], "Bob")
+
+        scores_b = client_b.post("/api/score", json={"player": "Bob", "delta": 500}).get_json()
+        self.assertEqual(scores_b, {"Bob": 500})
+        self.assertEqual(self.game.scores, {"Alice": 0})
+
+        status_b = client_b.get("/api/status").get_json()
+        self.assertEqual(status_b["room_code"], room_b)
+        self.assertEqual(status_b["scores"], {"Bob": 500})
+
+        next_b = client_b.post("/api/next", json={"expected_index": 0}).get_json()
+        self.assertEqual(next_b["room_code"], room_b)
+        self.assertEqual(next_b["internal_index"], 1)
+        self.assertEqual(self.game.current_index, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

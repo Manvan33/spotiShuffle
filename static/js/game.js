@@ -1,25 +1,20 @@
 (() => {
     const { t, icon, formatNumber, onChange } = window.SpotiI18n;
-
-    const PLACEHOLDER_ART =
-        "data:image/svg+xml;utf8," +
-        encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 300 300">' +
-                '<rect width="300" height="300" fill="#181818"/>' +
-                '<text x="50%" y="50%" fill="#535353" font-family="sans-serif" font-size="24" text-anchor="middle" dy=".35em">No Cover</text>' +
-                "</svg>"
-        );
-
-    const gameRoot = document.getElementById("game-container");
-    const autoRevealSeconds = Number(gameRoot.dataset.autoRevealSeconds || 30);
+    const {
+        PLACEHOLDER_ART,
+        buildOutcomeIcons,
+        syncLikeButton,
+        toggleLikeTrack,
+        renderEndStats,
+        renderEndTracklist,
+        bindCopyJoinButtons,
+    } = window.SpotiUI;
 
     let currentSongData = null;
-    let revealInterval = null;
     let isAutoRevealEnabled = true;
     let isCurrentlyPlaying = null;
     let pollInterval = null;
     let isTransitioning = false;
-    let transitionGraceUntil = 0;
     let toastTimeout = null;
     let lastRoundResultsKey = null;
     let lastRoundDeltasKey = null;
@@ -33,7 +28,6 @@
         hostFinalTracklist: document.getElementById("host-final-tracklist"),
         btnHostReplay: document.getElementById("btn-host-replay"),
         btnHostLike: document.getElementById("btn-host-like"),
-        btnHostLikeLabel: document.getElementById("btn-host-like-label"),
         albumArt: document.getElementById("album-art"),
         songTitle: document.getElementById("song-title"),
         songArtist: document.getElementById("song-artist"),
@@ -69,142 +63,6 @@
     let isAdminOpen = false;
     let lastFinishedStats = null;
     let lastFinishedTracklist = null;
-    const hostLikedUris = new Set();
-
-    function spotifyTrackUrl(uri) {
-        if (!uri || typeof uri !== "string") return null;
-        const m = uri.match(/^spotify:track:([A-Za-z0-9]+)$/);
-        return m ? `https://open.spotify.com/track/${m[1]}` : null;
-    }
-
-    function syncHostLikeButton(btn, uri, withLabel = false) {
-        if (!btn) return;
-        const isLiked = Boolean(uri && hostLikedUris.has(uri));
-        btn.classList.toggle("liked", isLiked);
-        btn.setAttribute("aria-pressed", String(isLiked));
-        const titleText = isLiked ? t("play.liked_track") : t("play.like_track");
-        btn.title = titleText;
-        btn.setAttribute("aria-label", titleText);
-        if (withLabel) {
-            btn.innerHTML = `${icon(isLiked ? "heartFilled" : "heart")}<span>${titleText}</span>`;
-        } else {
-            btn.innerHTML = icon(isLiked ? "heartFilled" : "heart");
-        }
-        if (uri) btn.dataset.hostLikeUri = uri;
-    }
-
-    async function toggleHostLike(uri, triggerBtn, withLabel = false) {
-        if (!uri) return;
-        const nextLiked = !hostLikedUris.has(uri);
-        if (triggerBtn) triggerBtn.disabled = true;
-        try {
-            const res = await fetch("/api/track/like", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ uri, liked: nextLiked, as_host: true }),
-            });
-            const data = await res.json();
-            if (!res.ok) {
-                if (data.needs_reconnect) {
-                    showToast(t("play.like_need_reconnect"));
-                } else if (data.needs_spotify) {
-                    showToast(t("play.like_need_spotify"));
-                } else {
-                    showToast(data.error || "Could not like track.");
-                }
-                return;
-            }
-            if (data.liked) {
-                hostLikedUris.add(uri);
-            } else {
-                hostLikedUris.delete(uri);
-            }
-            if (els.btnHostLike && currentSongData?.uri === uri) {
-                syncHostLikeButton(els.btnHostLike, uri, true);
-            }
-            document.querySelectorAll(`[data-host-like-uri="${CSS.escape(uri)}"]`).forEach((b) => {
-                syncHostLikeButton(b, uri, b === els.btnHostLike);
-            });
-        } catch (err) {
-            console.error("Host like error:", err);
-            showToast("Network error while liking track.");
-        } finally {
-            if (triggerBtn) triggerBtn.disabled = false;
-        }
-    }
-
-    function renderHostEndTracklist(tracklist) {
-        lastFinishedTracklist = Array.isArray(tracklist) ? tracklist : null;
-        const container = els.hostFinalTracklist;
-        if (!container) return;
-        container.innerHTML = "";
-        if (!lastFinishedTracklist || lastFinishedTracklist.length === 0) {
-            container.hidden = true;
-            return;
-        }
-
-        const heading = document.createElement("h3");
-        heading.className = "end-stats-heading";
-        heading.textContent = t("play.tracklist_title", { n: lastFinishedTracklist.length });
-        container.appendChild(heading);
-
-        const list = document.createElement("div");
-        list.className = "tracklist-list";
-        for (const item of lastFinishedTracklist) {
-            const row = document.createElement("div");
-            row.className = "tracklist-row";
-
-            const idxEl = document.createElement("span");
-            idxEl.className = "tracklist-index";
-            idxEl.textContent = String(item.index ?? "");
-
-            const cover = document.createElement("img");
-            cover.className = "tracklist-cover";
-            cover.src = item.image || PLACEHOLDER_ART;
-            cover.alt = "";
-            cover.loading = "lazy";
-
-            const info = document.createElement("div");
-            info.className = "tracklist-info";
-
-            const url = spotifyTrackUrl(item.uri);
-            const titleEl = document.createElement(url ? "a" : "div");
-            titleEl.className = "tracklist-title";
-            titleEl.textContent = item.title || "";
-            if (url) {
-                titleEl.href = url;
-                titleEl.target = "_blank";
-                titleEl.rel = "noopener noreferrer";
-            }
-
-            const artistEl = document.createElement("div");
-            artistEl.className = "tracklist-artist";
-            artistEl.textContent = item.artist || "";
-            info.append(titleEl, artistEl);
-
-            const right = document.createElement("div");
-            right.className = "tracklist-right";
-            if (item.owner) {
-                const ownerPill = document.createElement("span");
-                ownerPill.className = "tracklist-owner";
-                ownerPill.textContent = item.owner;
-                right.appendChild(ownerPill);
-            }
-            if (item.uri) {
-                const likeBtn = document.createElement("button");
-                likeBtn.type = "button";
-                likeBtn.className = "secondary like-track-btn tracklist-like-btn icon-btn";
-                syncHostLikeButton(likeBtn, item.uri, false);
-                likeBtn.addEventListener("click", () => toggleHostLike(item.uri, likeBtn, false));
-                right.appendChild(likeBtn);
-            }
-
-            row.append(idxEl, cover, info, right);
-            list.appendChild(row);
-        }
-        container.appendChild(list);
-        container.hidden = false;
-    }
 
     function setAdminOpen(open) {
         isAdminOpen = Boolean(open);
@@ -244,79 +102,11 @@
         }
     }
 
-    function clearAutoRevealTimer() {
-        if (revealInterval) {
-            clearInterval(revealInterval);
-            revealInterval = null;
-        }
+    function hideRevealCountdown() {
         if (els.revealCountdown) {
             els.revealCountdown.classList.remove("urgent");
             els.revealCountdown.hidden = true;
         }
-    }
-
-    function renderHostEndStats(stats) {
-        lastFinishedStats = stats || null;
-        const container = els.hostFinalStats;
-        if (!container) return;
-        container.innerHTML = "";
-        if (!stats || (!stats.rounds_played && (!stats.awards || stats.awards.length === 0))) {
-            container.hidden = true;
-            return;
-        }
-
-        const heading = document.createElement("h3");
-        heading.className = "end-stats-heading";
-        heading.textContent = t("stats.title");
-        container.appendChild(heading);
-
-        const summary = document.createElement("div");
-        summary.className = "stats-summary-bar";
-        for (const [val, label] of [
-            [String(stats.rounds_played || 0), t("stats.rounds")],
-            [String(stats.total_votes || 0), t("stats.votes")],
-            [`${stats.overall_accuracy_pct || 0}%`, t("stats.accuracy")],
-        ]) {
-            const pill = document.createElement("div");
-            pill.className = "stats-metric-pill";
-            const strong = document.createElement("strong");
-            strong.textContent = val;
-            const span = document.createElement("span");
-            span.textContent = label;
-            pill.append(strong, span);
-            summary.appendChild(pill);
-        }
-        container.appendChild(summary);
-
-        const awards = Array.isArray(stats.awards) ? stats.awards : [];
-        if (awards.length > 0) {
-            const grid = document.createElement("div");
-            grid.className = "awards-grid";
-            awards.forEach((award, idx) => {
-                const card = document.createElement("div");
-                card.className = "award-card";
-                card.style.setProperty("--award-idx", String(idx));
-                const icoWrap = document.createElement("div");
-                icoWrap.className = "award-icon";
-                icoWrap.innerHTML = icon(award.icon || "music");
-                const body = document.createElement("div");
-                body.className = "award-body";
-                const titleEl = document.createElement("div");
-                titleEl.className = "award-title";
-                titleEl.textContent = t(`stats.${award.id}.title`);
-                const winnerEl = document.createElement("div");
-                winnerEl.className = "award-winner";
-                winnerEl.textContent = award.player || "";
-                const descEl = document.createElement("div");
-                descEl.className = "award-desc";
-                descEl.textContent = t(`stats.${award.id}.desc`, award.vars || {});
-                body.append(titleEl, winnerEl, descEl);
-                card.append(icoWrap, body);
-                grid.appendChild(card);
-            });
-            container.appendChild(grid);
-        }
-        container.hidden = false;
     }
 
     function renderRoundResults(results, force = false) {
@@ -420,7 +210,7 @@
             els.btnAutoReveal.textContent = isAutoRevealEnabled
                 ? t("host.auto_reveal_on")
                 : t("host.auto_reveal_off");
-            clearAutoRevealTimer();
+            hideRevealCountdown();
         }
     }
 
@@ -429,12 +219,17 @@
 
         if (data.finished) {
             currentSongData = null;
-            clearAutoRevealTimer();
+            hideRevealCountdown();
             stopPolling();
             els.songContent.style.display = "none";
             els.finishedContent.style.display = "block";
-            renderHostEndStats(data.stats);
-            renderHostEndTracklist(data.tracklist || []);
+            lastFinishedStats = data.stats || null;
+            lastFinishedTracklist = Array.isArray(data.tracklist) ? data.tracklist : null;
+            renderEndStats(els.hostFinalStats, lastFinishedStats);
+            renderEndTracklist(els.hostFinalTracklist, lastFinishedTracklist, {
+                asHost: true,
+                onError: showToast,
+            });
             if (els.btnHostReplay) {
                 els.btnHostReplay.hidden = !data.can_replay;
             }
@@ -466,7 +261,7 @@
 
         els.playerBox.classList.toggle("visible", Boolean(data.revealed));
         if (els.btnHostLike && data.uri) {
-            syncHostLikeButton(els.btnHostLike, data.uri, true);
+            syncLikeButton(els.btnHostLike, data.uri, { withLabel: true });
         }
         if (els.lyricsBox && els.btnLyricsLabel) {
             els.lyricsBox.hidden = true;
@@ -486,16 +281,14 @@
     async function loadCurrentSong({ autoPlay = true } = {}) {
         if (isTransitioning) return;
         isTransitioning = true;
-        clearAutoRevealTimer();
+        hideRevealCountdown();
         try {
             const response = await fetch("/api/current");
             const data = await response.json();
             if (!renderSong(data)) return;
 
             if (autoPlay) {
-                transitionGraceUntil = Date.now() + 3500;
                 await playSong();
-                transitionGraceUntil = Date.now() + 3500;
             }
             if (!pollInterval) {
                 pollInterval = setInterval(checkPlaybackStatus, 1000);
@@ -509,7 +302,7 @@
     }
 
     async function checkPlaybackStatus() {
-        if (!currentSongData || isTransitioning) return;
+        if (!currentSongData || isTransitioning || document.hidden) return;
 
         try {
             const res = await fetch("/api/status");
@@ -606,7 +399,7 @@
     }
 
     async function revealPlayer() {
-        clearAutoRevealTimer();
+        hideRevealCountdown();
         els.playerBox.classList.add("visible");
         els.btnAutoReveal.textContent = isAutoRevealEnabled
             ? t("host.auto_reveal_on")
@@ -651,10 +444,10 @@
         }
     }
 
-    async function nextSong(fromSpotifySkip = false) {
+    async function nextSong() {
         if (isTransitioning) return;
         isTransitioning = true;
-        clearAutoRevealTimer();
+        hideRevealCountdown();
         try {
             await fetch("/api/next", {
                 method: "POST",
@@ -672,7 +465,7 @@
     async function previousSong() {
         if (isTransitioning) return;
         isTransitioning = true;
-        clearAutoRevealTimer();
+        hideRevealCountdown();
         try {
             await fetch("/api/previous", { method: "POST" });
         } finally {
@@ -706,27 +499,10 @@
             const player = row.dataset.player;
             const iconsEl = row.querySelector(".lb-icons");
             if (iconsEl) {
-                const outcome = roundOutcomes[player];
-                const items = [];
-                if (outcome && typeof outcome.song_correct === "boolean") {
-                    items.push(["music", t("play.chip_title"), outcome.song_correct]);
-                }
-                if (outcome && typeof outcome.artist_correct === "boolean") {
-                    items.push(["mic", t("play.chip_artist"), outcome.artist_correct]);
-                }
-                if (outcome && typeof outcome.owner_correct === "boolean") {
-                    items.push(["user", t("play.chip_owner"), outcome.owner_correct]);
-                }
+                const outcomeIcons = buildOutcomeIcons(roundOutcomes[player]);
                 iconsEl.innerHTML = "";
-                if (items.length > 0) {
-                    for (const [icoName, label, isOk] of items) {
-                        const badge = document.createElement("span");
-                        badge.className = `lb-icon ${isOk ? "ok" : "miss"}`;
-                        badge.title = label;
-                        badge.setAttribute("aria-label", `${label}: ${isOk ? "OK" : "X"}`);
-                        badge.innerHTML = icon(icoName);
-                        iconsEl.appendChild(badge);
-                    }
+                if (outcomeIcons) {
+                    outcomeIcons.forEach((badge) => iconsEl.appendChild(badge));
                     iconsEl.hidden = false;
                 } else {
                     iconsEl.hidden = true;
@@ -783,11 +559,14 @@
     els.btnPrev.addEventListener("click", previousSong);
     els.btnReveal.addEventListener("click", revealPlayer);
     els.btnAutoReveal.addEventListener("click", toggleAutoReveal);
-    els.btnNext.addEventListener("click", () => nextSong(false));
+    els.btnNext.addEventListener("click", nextSong);
 
     els.btnHostLike?.addEventListener("click", () => {
         if (currentSongData && currentSongData.uri) {
-            toggleHostLike(currentSongData.uri, els.btnHostLike, true);
+            toggleLikeTrack(currentSongData.uri, els.btnHostLike, {
+                asHost: true,
+                onError: showToast,
+            });
         }
     });
 
@@ -858,24 +637,7 @@
         setAdminOpen(false);
     });
 
-    document.querySelectorAll(".copy-join-btn").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-            const url = btn.dataset.joinUrl;
-            if (!url) return;
-            const label = btn.querySelector("span");
-            try {
-                await navigator.clipboard.writeText(url);
-                if (label) {
-                    label.textContent = t("host.copied");
-                    setTimeout(() => {
-                        label.textContent = t("host.copy_link");
-                    }, 1800);
-                }
-            } catch {
-                showToast(url);
-            }
-        });
-    });
+    bindCopyJoinButtons(document.querySelectorAll(".copy-join-btn"), showToast);
 
     els.awardPoints.addEventListener("click", (event) => {
         const btn = event.target.closest("button[data-player]");
@@ -905,7 +667,7 @@
             togglePlayback();
         } else if (event.key === "ArrowRight") {
             event.preventDefault();
-            nextSong(false);
+            nextSong();
         } else if (event.key === "ArrowLeft" && !els.btnPrev.disabled) {
             event.preventDefault();
             previousSong();
@@ -921,13 +683,16 @@
             });
         }
         if (lastFinishedStats && els.finishedContent && !els.finishedContent.hidden) {
-            renderHostEndStats(lastFinishedStats);
+            renderEndStats(els.hostFinalStats, lastFinishedStats);
         }
         if (lastFinishedTracklist && els.finishedContent && !els.finishedContent.hidden) {
-            renderHostEndTracklist(lastFinishedTracklist);
+            renderEndTracklist(els.hostFinalTracklist, lastFinishedTracklist, {
+                asHost: true,
+                onError: showToast,
+            });
         }
         if (els.btnHostLike && currentSongData?.uri) {
-            syncHostLikeButton(els.btnHostLike, currentSongData.uri, true);
+            syncLikeButton(els.btnHostLike, currentSongData.uri, { withLabel: true });
         }
     });
 

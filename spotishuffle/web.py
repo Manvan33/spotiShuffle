@@ -36,7 +36,13 @@ from spotipy.oauth2 import SpotifyOauthError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from spotishuffle.config import BASE_DIR, Config
-from spotishuffle.game import DEFAULT_SONGS_PER_PLAYER, SONG_MODES, GameManager, PlayerStore
+from spotishuffle.game import (
+    DEFAULT_SONGS_PER_PLAYER,
+    SONG_MODES,
+    GameManager,
+    PlayerStore,
+    strip_title_metadata,
+)
 from spotishuffle.spotify_client import PLAYER_SOURCE_TYPES, Song, SpotifyService
 
 logger = logging.getLogger(__name__)
@@ -80,10 +86,21 @@ def _parse_songs_per_player(raw: Any) -> int | None:
     return None if val <= 0 else val
 
 
+def _format_spotify_load_error(player: str, source_value: str, exc: SpotifyException) -> str:
+    """Format a user-friendly warning message when a player's Spotify source fails to load."""
+    if exc.http_status == 404 and "37i9dQ" in source_value:
+        return (
+            f"{player} (Spotify blocks API access to editorial/Wrapped playlists — "
+            "use Liked Songs or Top Tracks instead)"
+        )
+    if exc.http_status == 404:
+        return f"{player} (playlist not found or private)"
+    return f"{player} (Spotify error {exc.http_status})"
+
+
 def _fetch_lyrics(title: str, artist: str, duration_ms: int = 0) -> str | None:
     """Fetch plain lyrics from lrclib.net (free, no API key required)."""
-    clean_title = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", title)
-    clean_title = re.sub(r"\s+-\s+.*$", "", clean_title).strip() or title
+    clean_title = strip_title_metadata(title) or title
     primary_artist = artist.split(",")[0].strip() or artist
 
     params: dict[str, Any] = {
@@ -490,24 +507,33 @@ def create_app(
                 logger.warning("Failed to refresh player Spotify token: %s", exc)
                 return None, None
         return token_info, display_name
-    setup_state: dict[str, Any] = {
-        "status": "idle",
-        "step": "",
-        "detail": "",
-        "percent": 0,
-        "completed_players": 0,
-        "total_players": 0,
-        "tracks_loaded": 0,
-        "auth_url": None,
-        "warnings": [],
-        "error": None,
-    }
+    def _default_setup_state() -> dict[str, Any]:
+        return {
+            "status": "idle",
+            "step": "",
+            "detail": "",
+            "percent": 0,
+            "completed_players": 0,
+            "total_players": 0,
+            "tracks_loaded": 0,
+            "auth_url": None,
+            "warnings": [],
+            "error": None,
+        }
 
-    def _set_setup_state(**updates: Any) -> None:
+    setup_states: dict[int, dict[str, Any]] = {}
+
+    def _get_setup_state(target_gm: GameManager) -> dict[str, Any]:
         with setup_lock:
-            setup_state.update(updates)
+            return dict(setup_states.get(id(target_gm)) or _default_setup_state())
+
+    def _set_setup_state(target_gm: GameManager, **updates: Any) -> None:
+        with setup_lock:
+            state = setup_states.setdefault(id(target_gm), _default_setup_state())
+            state.update(updates)
 
     def _run_setup_job(
+        target_gm: GameManager,
         player_sources: list[dict[str, Any]],
         *,
         guess_owner: bool = True,
@@ -539,6 +565,7 @@ def create_app(
                     )
                 auth_url = sp.get_authorize_url(state=host_state)
                 _set_setup_state(
+                    target_gm,
                     status="auth",
                     step="Waiting for Spotify login...",
                     detail="Click the button below to authorize Spotify in your browser.",
@@ -553,6 +580,7 @@ def create_app(
                         pending_host_oauth["event"] = None
                 if not completed or err or not sp.has_cached_token():
                     _set_setup_state(
+                        target_gm,
                         status="error",
                         step="Spotify authentication failed",
                         detail="",
@@ -561,10 +589,11 @@ def create_app(
                         error=err or "Spotify authentication timed out. Please try again.",
                     )
                     return
-                _set_setup_state(auth_url=None)
+                _set_setup_state(target_gm, auth_url=None)
             else:
                 auth_url = sp.get_authorize_url()
                 _set_setup_state(
+                    target_gm,
                     status="auth",
                     step="Waiting for Spotify login...",
                     detail="Click the button below to authorize Spotify in your browser.",
@@ -578,6 +607,7 @@ def create_app(
                     if "invalid_grant" in str(exc):
                         _clear_host_cache()
                     _set_setup_state(
+                        target_gm,
                         status="error",
                         step="Spotify authentication failed",
                         detail="",
@@ -586,7 +616,7 @@ def create_app(
                         error="Spotify authentication failed. Please try again.",
                     )
                     return
-                _set_setup_state(auth_url=None)
+                _set_setup_state(target_gm, auth_url=None)
 
         for idx, entry in enumerate(player_sources, start=1):
             player = entry["name"]
@@ -597,6 +627,7 @@ def create_app(
 
             base_percent = int(((idx - 1) / total) * 90)
             _set_setup_state(
+                target_gm,
                 status="loading",
                 step=f"Loading tracks {idx}/{total}: {player}",
                 detail=f"{len(all_songs)} tracks loaded so far...",
@@ -609,6 +640,7 @@ def create_app(
             def _on_page(player_count: int, _player: str = player, _idx: int = idx) -> None:
                 running_total = len(all_songs) + player_count
                 _set_setup_state(
+                    target_gm,
                     status="loading",
                     step=f"Loading tracks {_idx}/{total}: {_player}",
                     detail=f"{running_total} tracks loaded so far...",
@@ -635,6 +667,7 @@ def create_app(
                 if not token_info and "invalid_grant" in str(exc):
                     _clear_host_cache()
                 _set_setup_state(
+                    target_gm,
                     status="error",
                     step="Spotify authentication failed",
                     detail="",
@@ -644,19 +677,13 @@ def create_app(
                 return
             except SpotifyException as exc:
                 logger.warning("Error loading source for %s (%s): %s", player, source_value, exc)
-                if exc.http_status == 404 and "37i9dQ" in source_value:
-                    failed_players.append(
-                        f"{player} (Spotify blocks API access to editorial/Wrapped playlists — use Liked Songs or Top Tracks instead)"
-                    )
-                elif exc.http_status == 404:
-                    failed_players.append(f"{player} (playlist not found or private)")
-                else:
-                    failed_players.append(f"{player} (Spotify error {exc.http_status})")
+                failed_players.append(_format_spotify_load_error(player, source_value, exc))
             except Exception as exc:
                 logger.warning("Error loading source for %s (%s): %s", player, source_value, exc)
                 failed_players.append(player)
 
             _set_setup_state(
+                target_gm,
                 completed_players=idx,
                 tracks_loaded=len(all_songs),
                 percent=int((idx / total) * 90),
@@ -669,6 +696,7 @@ def create_app(
                 else ""
             )
             _set_setup_state(
+                target_gm,
                 status="error",
                 step="Failed to load playlists",
                 detail="",
@@ -679,13 +707,14 @@ def create_app(
             return
 
         _set_setup_state(
+            target_gm,
             status="loading",
             step=f"Shuffling {len(all_songs)} tracks...",
             detail="Almost ready!",
             percent=96,
             tracks_loaded=len(all_songs),
         )
-        gm.start_new_game(
+        target_gm.start_new_game(
             players_map,
             all_songs,
             guess_owner=guess_owner,
@@ -694,13 +723,16 @@ def create_app(
             songs_per_player=songs_per_player,
             preserve_lobby=preserve_lobby,
         )
-        supervisor.note_transition()
-        try:
-            _start_current_song_playback()
-        except Exception as exc:
-            logger.debug("Initial server-side playback start skipped: %s", exc)
-        selected_total = gm.get_current_payload().get("total", len(all_songs))
+        room_registry.register(target_gm)
+        if target_gm is gm:
+            supervisor.note_transition()
+            try:
+                _start_current_song_playback(target_gm)
+            except Exception as exc:
+                logger.debug("Initial server-side playback start skipped: %s", exc)
+        selected_total = target_gm.get_current_payload().get("total", len(all_songs))
         _set_setup_state(
+            target_gm,
             status="done",
             step=f"Ready with {selected_total} tracks!",
             detail="Starting game...",
@@ -789,12 +821,7 @@ def create_app(
                 break
             except SpotifyException as exc:
                 logger.warning("Error loading playlist for %s (%s): %s", player, link, exc)
-                if exc.http_status == 404 and "37i9dQ" in link:
-                    failed_players.append(f"{player} (Spotify-generated playlist not accessible via API)")
-                elif exc.http_status == 404:
-                    failed_players.append(f"{player} (playlist not found or private)")
-                else:
-                    failed_players.append(f"{player} (Spotify error {exc.http_status})")
+                failed_players.append(_format_spotify_load_error(player, link, exc))
             except Exception as exc:
                 logger.warning("Error loading playlist for %s (%s): %s", player, link, exc)
                 failed_players.append(player)
@@ -816,7 +843,8 @@ def create_app(
             flash("No playable songs were loaded. Check your playlist links and Spotify auth.", "error")
             return redirect(url_for("host_setup"))
 
-        gm.start_new_game(
+        target_gm = _resolve_host_game()
+        target_gm.start_new_game(
             players,
             all_songs,
             guess_owner=guess_owner,
@@ -824,6 +852,8 @@ def create_app(
             song_mode=song_mode,
             songs_per_player=songs_per_player,
         )
+        room_registry.register(target_gm)
+        session["host_room_code"] = target_gm.room_code
         return redirect(url_for("game"))
 
     @app.route("/api/setup/start", methods=["POST"])
@@ -847,7 +877,8 @@ def create_app(
                     return jsonify({"error": name_error}), 400
                 manual_players[clean_name] = clean_link
 
-        lobby_entries = gm.get_lobby_player_entries()
+        target_gm = _resolve_host_game()
+        lobby_entries = target_gm.get_lobby_player_entries()
         combined_sources: list[dict[str, Any]] = []
         seen_names: set[str] = set()
 
@@ -882,9 +913,10 @@ def create_app(
             ), 400
 
         with setup_lock:
-            if setup_state["status"] in {"auth", "loading"}:
-                return jsonify({"status": setup_state["status"], "message": "Setup already in progress"}), 202
-            setup_state.update(
+            state = setup_states.setdefault(id(target_gm), _default_setup_state())
+            if state["status"] in {"auth", "loading"}:
+                return jsonify({"status": state["status"], "message": "Setup already in progress"}), 202
+            state.update(
                 {
                     "status": "loading",
                     "step": "Starting...",
@@ -903,7 +935,7 @@ def create_app(
             store.save(manual_players)
         thread = threading.Thread(
             target=_run_setup_job,
-            args=(combined_sources,),
+            args=(target_gm, combined_sources),
             kwargs={
                 "guess_owner": guess_owner,
                 "guess_song": guess_song,
@@ -1203,8 +1235,7 @@ def create_app(
 
     @app.route("/api/setup/progress")
     def api_setup_progress():
-        with setup_lock:
-            return jsonify(dict(setup_state))
+        return jsonify(_get_setup_state(_resolve_host_game()))
 
     @app.route("/game")
     def game():
@@ -1458,14 +1489,15 @@ def create_app(
             return jsonify({"error": err}), status_code
         return jsonify(payload)
 
-    def _start_current_song_playback() -> str:
+    def _start_current_song_playback(target_gm: GameManager | None = None) -> str:
         """Start or resume the current song on Spotify without dropping mobile audio focus."""
-        song = gm.get_current_song()
+        active_gm = target_gm or gm
+        song = active_gm.get_current_song()
         if song is None:
             return "no_song"
 
-        next_song_uri = gm.get_next_song_uri()
-        current_idx = gm.current_index
+        next_song_uri = active_gm.get_next_song_uri()
+        current_idx = active_gm.current_index
 
         current_playback = sp.current_playback()
         current_item = (current_playback or {}).get("item")
@@ -1474,13 +1506,13 @@ def create_app(
                 sp.start_playback()
                 return "resumed"
 
-            if gm.last_queued_index != current_idx:
+            if active_gm.last_queued_index != current_idx:
                 if next_song_uri:
                     try:
                         sp.add_to_queue(next_song_uri)
                     except Exception:
                         pass
-                gm.last_queued_index = current_idx
+                active_gm.last_queued_index = current_idx
                 return "playing (continued, queued next)"
             return "playing (continued)"
 
@@ -1489,8 +1521,9 @@ def create_app(
             uris.append(next_song_uri)
 
         sp.start_playback(uris=uris)
-        gm.last_queued_index = current_idx
-        supervisor.note_transition()
+        active_gm.last_queued_index = current_idx
+        if active_gm is gm:
+            supervisor.note_transition()
         return "playing"
 
     supervisor = PlaybackSupervisor(
@@ -1532,15 +1565,16 @@ def create_app(
 
     @app.route("/api/current")
     def api_current():
-        return jsonify(gm.get_current_payload())
+        return jsonify(_resolve_host_game().get_current_payload())
 
     @app.route("/api/play", methods=["POST"])
     def api_play():
-        if gm.get_current_song() is None:
+        target_gm = _resolve_host_game()
+        if target_gm.get_current_song() is None:
             return jsonify({"error": "No song to play"}), 400
 
         try:
-            status = _start_current_song_playback()
+            status = _start_current_song_playback(target_gm)
             return jsonify({"status": status})
         except SpotifyException as exc:
             logger.error("Spotify playback error: %s", exc)
@@ -1569,13 +1603,17 @@ def create_app(
         expected_index = data.get("expected_index")
         if expected_index is not None and not _is_strict_int(expected_index):
             return jsonify({"error": "Invalid 'expected_index' parameter"}), 400
-        supervisor.note_transition()
-        return jsonify(gm.advance(expected_index=expected_index))
+        target_gm = _resolve_host_game()
+        if target_gm is gm:
+            supervisor.note_transition()
+        return jsonify(target_gm.advance(expected_index=expected_index))
 
     @app.route("/api/previous", methods=["POST"])
     def api_previous():
-        supervisor.note_transition()
-        return jsonify(gm.previous())
+        target_gm = _resolve_host_game()
+        if target_gm is gm:
+            supervisor.note_transition()
+        return jsonify(target_gm.previous())
 
     @app.route("/api/jump", methods=["POST"])
     def api_jump():
@@ -1583,18 +1621,26 @@ def create_app(
         new_index = data.get("index")
         if not _is_strict_int(new_index):
             return jsonify({"error": "Invalid 'index' parameter"}), 400
-        supervisor.note_transition()
-        return jsonify(gm.jump_to(new_index))
+        target_gm = _resolve_host_game()
+        if target_gm is gm:
+            supervisor.note_transition()
+        return jsonify(target_gm.jump_to(new_index))
 
     @app.route("/api/status")
     def api_status():
-        host_mp = gm.get_host_round_state()
+        target_gm = _resolve_host_game()
+        host_mp = target_gm.get_host_round_state()
         try:
-            cache_hit, playback, cache_err = supervisor.get_cached_playback()
-            if cache_hit and cache_err is None:
-                pass
+            cache_hit, playback, cache_err = (
+                supervisor.get_cached_playback() if target_gm is gm else (False, None, None)
+            )
+            if target_gm is gm:
+                if cache_hit and cache_err is None:
+                    pass
+                else:
+                    playback = sp.current_playback()
             else:
-                playback = sp.current_playback()
+                playback = None
             if not playback:
                 return jsonify(
                     {
@@ -1602,7 +1648,7 @@ def create_app(
                         "progress_ms": 0,
                         "duration_ms": 0,
                         "uri": None,
-                        "scores": gm.scores,
+                        "scores": target_gm.scores,
                         "playing_index": -1,
                         **host_mp,
                     }
@@ -1610,7 +1656,7 @@ def create_app(
 
             item = playback.get("item")
             current_uri = item.get("uri") if item else None
-            playing_index = gm.find_playing_index(current_uri)
+            playing_index = target_gm.find_playing_index(current_uri)
 
             return jsonify(
                 {
@@ -1618,14 +1664,14 @@ def create_app(
                     "progress_ms": int(playback.get("progress_ms") or 0),
                     "duration_ms": int(item.get("duration_ms") or 0) if item else 0,
                     "uri": current_uri,
-                    "scores": gm.scores,
+                    "scores": target_gm.scores,
                     "playing_index": playing_index,
                     **host_mp,
                 }
             )
         except Exception as exc:
             logger.warning("Playback status polling error: %s", exc)
-            return jsonify({"error": str(exc), "scores": gm.scores, **host_mp}), 500
+            return jsonify({"error": str(exc), "scores": target_gm.scores, **host_mp}), 500
 
     @app.route("/api/score", methods=["POST"])
     def api_score():
@@ -1634,7 +1680,7 @@ def create_app(
         delta = data.get("delta", 1)
         if not isinstance(player, str) or not _is_strict_int(delta):
             return jsonify({"error": "Invalid 'player' or 'delta' parameter"}), 400
-        return jsonify(gm.update_score(player, delta))
+        return jsonify(_resolve_host_game().update_score(player, delta))
 
     return app
 

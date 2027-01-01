@@ -39,17 +39,6 @@ class Song:
         if not self.owners:
             object.__setattr__(self, "owners", (self.player,))
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "player": self.player,
-            "owners": list(self.owners),
-            "title": self.title,
-            "artist": self.artist,
-            "uri": self.uri,
-            "image": self.image,
-            "duration_ms": self.duration_ms,
-        }
-
 
 class SpotifyService:
     """Lazy wrapper around Spotipy for playlist loading and playback control."""
@@ -347,24 +336,27 @@ class SpotifyService:
                 return parts[-1]
         return None
 
-    def save_track(
-        self, track_uri: str, *, token_info: dict[str, Any] | None = None
-    ) -> None:
-        """Add a track to the authenticated user's Spotify Liked Songs."""
+    def _resolve_track_and_client(
+        self, track_uri: str, token_info: dict[str, Any] | None = None
+    ) -> tuple[str, spotipy.Spotify]:
         track_id = self.extract_track_id(track_uri)
         if not track_id:
             raise ValueError("Invalid Spotify track URI.")
         user_client = self.client_from_token(token_info) if token_info else self.client
+        return track_id, user_client
+
+    def save_track(
+        self, track_uri: str, *, token_info: dict[str, Any] | None = None
+    ) -> None:
+        """Add a track to the authenticated user's Spotify Liked Songs."""
+        track_id, user_client = self._resolve_track_and_client(track_uri, token_info)
         user_client.current_user_saved_tracks_add([track_id])
 
     def remove_saved_track(
         self, track_uri: str, *, token_info: dict[str, Any] | None = None
     ) -> None:
         """Remove a track from the authenticated user's Spotify Liked Songs."""
-        track_id = self.extract_track_id(track_uri)
-        if not track_id:
-            raise ValueError("Invalid Spotify track URI.")
-        user_client = self.client_from_token(token_info) if token_info else self.client
+        track_id, user_client = self._resolve_track_and_client(track_uri, token_info)
         user_client.current_user_saved_tracks_delete([track_id])
 
     def get_preferred_device_id(self) -> str | None:

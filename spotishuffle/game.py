@@ -146,12 +146,15 @@ def deduplicate_songs(songs: list[Song]) -> list[Song]:
     return result
 
 
+def strip_title_metadata(text: str) -> str:
+    """Remove parenthetical/bracketed suffixes and trailing ' - ...' metadata from track titles."""
+    cleaned = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", text)
+    return re.sub(r"\s+-\s+.*$", "", cleaned).strip()
+
+
 def normalize_song_text(text: str) -> str:
     """Normalize a song title or guess for forgiving blind-test comparison."""
-    # Remove parenthetical / bracketed suffixes like "(feat. X)", "(Remastered 2009)", "[Radio Edit]"
-    cleaned = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", text)
-    # Remove trailing " - Remastered..." / " - Single Version..." metadata
-    cleaned = re.sub(r"\s+-\s+.*$", "", cleaned)
+    cleaned = strip_title_metadata(text)
     # Strip diacritics / accents
     cleaned = unicodedata.normalize("NFKD", cleaned)
     cleaned = "".join(ch for ch in cleaned if not unicodedata.combining(ch))
@@ -1015,11 +1018,6 @@ class GameManager:
                 "round_outcomes": self._round_outcomes_by_player_locked(),
                 "scores": dict(self._scores),
             }
-
-    def get_game_stats(self) -> dict[str, Any]:
-        """Return end-of-game summary metrics and fun player awards."""
-        with self._lock:
-            return self._compute_game_stats_locked()
 
     def _compute_game_stats_locked(self) -> dict[str, Any]:
         rounds = [self._round_history[idx] for idx in sorted(self._round_history)]

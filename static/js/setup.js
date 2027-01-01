@@ -1,5 +1,10 @@
 (() => {
     const { t, icon, onChange } = window.SpotiI18n;
+    const {
+        populateSpotifyPlaylists,
+        resolveSourceLabel,
+        bindCopyJoinButtons,
+    } = window.SpotiUI;
 
     const PLAYER_SESSION_KEY = "songsroulette_player_session";
     const roomCode = (
@@ -262,27 +267,10 @@
             hostNameInput.value = hostSpotifyDisplayName;
         }
 
-        if (hostPlaylistSelect) {
-            const prevVal = hostPlaylistSelect.value;
-            hostPlaylistSelect.innerHTML = "";
-            const placeholder = document.createElement("option");
-            placeholder.value = "";
-            placeholder.textContent = t("lobby.select_playlist");
-            hostPlaylistSelect.appendChild(placeholder);
-
-            for (const pl of playlists) {
-                const opt = document.createElement("option");
-                opt.value = pl.id;
-                opt.textContent = `${pl.name} (${pl.tracks_total})`;
-                opt.dataset.playlistName = pl.name;
-                opt.dataset.spotifyGenerated = pl.is_spotify_generated ? "true" : "false";
-                hostPlaylistSelect.appendChild(opt);
-            }
-            if (prevVal) hostPlaylistSelect.value = prevVal;
-        }
+        populateSpotifyPlaylists(hostPlaylistSelect, playlists, { preserveSelection: true });
 
         syncHostDeviceText();
-        selectHostMethod(isHostSpotifyConnected ? selectedHostMethod : selectedHostMethod);
+        selectHostMethod(selectedHostMethod);
     }
 
     async function loadHostSpotifyStatus() {
@@ -520,13 +508,7 @@
             }
             sourceLabel = opt.dataset.playlistName || "Spotify Playlist";
         } else {
-            const labelMap = {
-                liked_songs: t("lobby.src_liked"),
-                top_short: t("lobby.src_top_short"),
-                top_medium: t("lobby.src_top_medium"),
-                top_long: t("lobby.src_top_long"),
-            };
-            sourceLabel = labelMap[selectedHostSource] || selectedHostSource;
+            sourceLabel = resolveSourceLabel(selectedHostSource);
         }
 
         btnHostJoinSubmit.disabled = true;
@@ -563,22 +545,7 @@
         }
     });
 
-    btnCopyLobby?.addEventListener("click", async () => {
-        const url = btnCopyLobby.dataset.joinUrl;
-        if (!url) return;
-        const label = btnCopyLobby.querySelector("span");
-        try {
-            await navigator.clipboard.writeText(url);
-            if (label) {
-                label.textContent = t("host.copied");
-                setTimeout(() => {
-                    label.textContent = t("host.copy_link");
-                }, 1800);
-            }
-        } catch {
-            showError(url);
-        }
-    });
+    bindCopyJoinButtons(btnCopyLobby, showError);
 
     onChange(() => {
         syncCountPill();
@@ -651,5 +618,7 @@
 
     loadHostSpotifyStatus();
     pollLobby(true);
-    setInterval(() => pollLobby(false), 2000);
+    setInterval(() => {
+        if (!document.hidden) pollLobby(false);
+    }, 2000);
 })();
