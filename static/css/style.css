@@ -388,7 +388,8 @@ kbd {
 .score-row {
     display: flex;
     justify-content: space-between;
-    padding: 10px 6px;
+    align-items: center;
+    padding: 10px;
     border-bottom: 1px solid var(--border);
 }
 
@@ -872,8 +873,6 @@ body.player-page {
 .score-row.me-row {
     background-color: rgba(29, 185, 84, 0.12);
     border-radius: 6px;
-    padding-left: 10px;
-    padding-right: 10px;
 }
 
 /* Game Mode Selector (Setup Page) */
@@ -1230,13 +1229,17 @@ body.player-page.has-bottom-bar {
     color: var(--accent);
 }
 
-/* Compact Voting Blocks & Balanced Grids */
+/* Clean Open Voting Sections (no nested boxes around choice grids) */
 .player-page .guess-block {
-    background-color: rgba(24, 24, 24, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 10px;
-    padding: 10px;
-    margin-bottom: 10px;
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    margin-bottom: 16px;
+}
+
+.player-page .guess-block:last-child {
+    margin-bottom: 4px;
 }
 
 .player-page .vote-prompt {
@@ -1244,9 +1247,11 @@ body.player-page.has-bottom-bar {
     align-items: center;
     justify-content: center;
     gap: 6px;
-    font-size: 0.86rem;
+    font-size: 0.82rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
     color: var(--text-muted);
-    margin: 0 0 8px;
+    margin: 0 0 9px;
 }
 
 .player-page .choice-grid {
@@ -1378,6 +1383,32 @@ body.player-page.has-bottom-bar {
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.lb-left > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mobile-leaderboard .score-delta,
+#scoreboard-list .score-delta {
+    min-width: 54px;
+    text-align: center;
+    box-sizing: border-box;
+}
+
+.score-delta.score-delta-empty {
+    visibility: hidden;
+    background: transparent;
+    padding: 2px 0;
+}
+
+.mobile-leaderboard .score-val {
+    min-width: 78px;
+    text-align: right;
 }
 
 .lb-icons {

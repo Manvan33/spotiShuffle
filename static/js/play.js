@@ -25,7 +25,7 @@
     let revealDeadlineEpochMs = null;
     let revealTotalSeconds = 30;
     let lastGameId = null;
-    let isSubmittingVote = false;
+    const submittingVoteTypes = new Set();
     let lastRoundIndex = null;
     let lastState = null;
     let choicesExpandedAfterReveal = false;
@@ -676,6 +676,8 @@
 
     function renderLeaderboard(container, leaderboard, hideScores = false) {
         container.innerHTML = "";
+        const hasAnyDelta =
+            !hideScores && leaderboard.some((entry) => Number(entry.round_points || 0) > 0);
         for (const [idx, entry] of leaderboard.entries()) {
             const rank = idx + 1;
             const row = document.createElement("div");
@@ -724,10 +726,15 @@
             }
 
             if (!hideScores) {
-                if (entry.round_points > 0) {
+                if (hasAnyDelta) {
                     const delta = document.createElement("span");
-                    delta.className = "score-delta";
-                    delta.textContent = `+${formatNumber(entry.round_points)}`;
+                    if (entry.round_points > 0) {
+                        delta.className = "score-delta";
+                        delta.textContent = `+${formatNumber(entry.round_points)}`;
+                    } else {
+                        delta.className = "score-delta score-delta-empty";
+                        delta.setAttribute("aria-hidden", "true");
+                    }
                     right.appendChild(delta);
                 }
 
@@ -998,7 +1005,7 @@
         if (wrong) btn.classList.add("wrong-choice");
 
         if (!locked && onClick) {
-            btn.addEventListener("click", onClick);
+            btn.addEventListener("click", () => onClick(btn));
         }
         return btn;
     }
@@ -1091,10 +1098,32 @@
         }
     }
 
-    async function submitVote(guess, type = "owner") {
-        if (isSubmittingVote || !playerToken) return;
-        isSubmittingVote = true;
+    async function submitVote(guess, type = "owner", clickedBtn = null) {
+        if (submittingVoteTypes.has(type) || !playerToken) return;
+        submittingVoteTypes.add(type);
         clearError();
+
+        // Instant optimistic feedback for this category only (never blocks other categories!)
+        const containerMap = {
+            song: els.pSongChoices,
+            artist: els.pArtistChoices,
+            owner: els.pChoices,
+        };
+        const gridEl = containerMap[type];
+        if (gridEl) {
+            gridEl.querySelectorAll(".choice-btn").forEach((b) => {
+                b.disabled = true;
+            });
+        }
+        if (clickedBtn && !clickedBtn.classList.contains("selected")) {
+            clickedBtn.classList.add("selected");
+            if (!clickedBtn.querySelector(".choice-mark")) {
+                const checkWrap = document.createElement("span");
+                checkWrap.className = "choice-mark";
+                checkWrap.innerHTML = icon("check");
+                clickedBtn.appendChild(checkWrap);
+            }
+        }
 
         try {
             const res = await fetch(`/api/room/${encodeURIComponent(activeRoom)}/vote`, {
@@ -1108,13 +1137,18 @@
             const data = await res.json();
             if (!res.ok) {
                 showError(data.error || "Could not submit vote.");
+                resetRenderCaches();
+                await pollState(true);
+            } else if (!eventSource) {
+                await pollState(true);
             }
-            await pollState();
         } catch (err) {
             console.error("Vote error:", err);
             showError("Network error while submitting vote.");
+            resetRenderCaches();
+            await pollState(true);
         } finally {
-            isSubmittingVote = false;
+            submittingVoteTypes.delete(type);
         }
     }
 
@@ -1337,7 +1371,7 @@
                             correct: state.revealed && titleOption === correctOption,
                             wrong: state.revealed && state.my_song_vote === titleOption && titleOption !== correctOption,
                             tooltip: titleOption,
-                            onClick: () => submitVote(titleOption, "song"),
+                            onClick: (btn) => submitVote(titleOption, "song", btn),
                         })
                     );
                 });
@@ -1370,7 +1404,7 @@
                             selected: state.my_artist_vote === artistOption,
                             correct: state.revealed && artistOption === state.artist,
                             wrong: state.revealed && state.my_artist_vote === artistOption && artistOption !== state.artist,
-                            onClick: () => submitVote(artistOption, "artist"),
+                            onClick: (btn) => submitVote(artistOption, "artist", btn),
                         })
                     );
                 }
@@ -1403,7 +1437,7 @@
                             selected: state.my_owner_vote === candidate,
                             correct: state.revealed && validOwners.includes(candidate),
                             wrong: state.revealed && state.my_owner_vote === candidate && !validOwners.includes(candidate),
-                            onClick: () => submitVote(candidate, "owner"),
+                            onClick: (btn) => submitVote(candidate, "owner", btn),
                         })
                     );
                 }

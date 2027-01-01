@@ -1,6 +1,6 @@
 [project]
 name = "spotishuffle"
-version = "0.2.0"
+version = "1.0.0"
 description = "Spotify playlist shuffle & blind-test party game with a Flask web UI and CLI"
 readme = "README.md"
 requires-python = ">=3.11"
