@@ -18,6 +18,8 @@
     let playerToken = null;
     let playerName = null;
     let pollTimer = null;
+    let pollIntervalMs = 1000;
+    let lastGameId = null;
     let isSubmittingVote = false;
     let lastRoundIndex = null;
     let lastState = null;
@@ -29,6 +31,34 @@
     let lastOwnerChoicesKey = null;
     let lastLeaderboardKey = null;
     let lastSummaryKey = null;
+    let lastFinishedKey = null;
+    const ROUND_TRANSITION_MS = 2000;
+    let roundTransitionUntil = 0;
+    let roundTransitionTimer = null;
+    const likedTrackUris = new Set();
+
+    function clearRoundTransition() {
+        if (roundTransitionTimer) {
+            clearTimeout(roundTransitionTimer);
+            roundTransitionTimer = null;
+        }
+        roundTransitionUntil = 0;
+    }
+
+    function triggerRoundTransition() {
+        clearRoundTransition();
+        roundTransitionUntil = Date.now() + ROUND_TRANSITION_MS;
+        if (els.pRoundLoadingBar) {
+            els.pRoundLoadingBar.classList.remove("animate");
+            void els.pRoundLoadingBar.offsetWidth;
+            els.pRoundLoadingBar.classList.add("animate");
+        }
+        roundTransitionTimer = setTimeout(() => {
+            roundTransitionTimer = null;
+            roundTransitionUntil = 0;
+            if (lastState) renderPlayState(lastState);
+        }, ROUND_TRANSITION_MS);
+    }
 
     function resetRenderCaches() {
         lastAlbumArtSrc = null;
@@ -37,6 +67,28 @@
         lastOwnerChoicesKey = null;
         lastLeaderboardKey = null;
         lastSummaryKey = null;
+        lastFinishedKey = null;
+    }
+
+    function shortenTitleParens(text, maxInnerLen = 14) {
+        return String(text || "").replace(/\(([^()]+)\)/g, (match, inner) => {
+            return inner.trim().length > maxInnerLen ? "(...)" : match;
+        });
+    }
+
+    function buildChoiceDisplayLabels(options) {
+        const shortened = options.map((opt) => shortenTitleParens(opt));
+        const counts = new Map();
+        for (const s of shortened) {
+            counts.set(s, (counts.get(s) || 0) + 1);
+        }
+        return options.map((raw, idx) => (counts.get(shortened[idx]) > 1 ? raw : shortened[idx]));
+    }
+
+    function spotifyTrackUrl(uri) {
+        if (!uri || typeof uri !== "string") return null;
+        const m = uri.match(/^spotify:track:([A-Za-z0-9]+)$/);
+        return m ? `https://open.spotify.com/track/${m[1]}` : null;
     }
 
     const els = {
@@ -85,6 +137,8 @@
         pSongTitle: document.getElementById("p-song-title"),
         pSongArtist: document.getElementById("p-song-artist"),
         pSongOwner: document.getElementById("p-song-owner"),
+        pRoundLoading: document.getElementById("p-round-loading"),
+        pRoundLoadingBar: document.getElementById("p-round-loading-bar"),
         pGridsWrapper: document.getElementById("p-grids-wrapper"),
         pSongGuessSection: document.getElementById("p-song-guess-section"),
         pSongPrompt: document.getElementById("p-song-prompt"),
@@ -102,6 +156,7 @@
         pSummaryChips: document.getElementById("p-summary-chips"),
         btnToggleChoices: document.getElementById("btn-toggle-choices"),
         btnToggleChoicesLabel: document.getElementById("btn-toggle-choices-label"),
+        btnLikeTrack: document.getElementById("btn-like-track"),
         btnPLyrics: document.getElementById("btn-p-lyrics"),
         lyricsModal: document.getElementById("lyrics-modal"),
         lyricsModalTitle: document.getElementById("lyrics-modal-title"),
@@ -111,6 +166,8 @@
         pLeaderboard: document.getElementById("p-leaderboard"),
         pFinalLeaderboard: document.getElementById("p-final-leaderboard"),
         pFinalStats: document.getElementById("p-final-stats"),
+        pFinalTracklist: document.getElementById("p-final-tracklist"),
+        btnReplaySame: document.getElementById("btn-replay-same"),
         btnRejoinNew: document.getElementById("btn-rejoin-new"),
     };
 
@@ -334,6 +391,7 @@
 
     function leaveToJoinScreen() {
         stopPolling();
+        clearRoundTransition();
         clearSession();
         playerToken = null;
         playerName = null;
@@ -492,6 +550,134 @@
         container.hidden = false;
     }
 
+    function syncLikeButtonState(btn, uri) {
+        if (!btn) return;
+        const isLiked = Boolean(uri && likedTrackUris.has(uri));
+        btn.classList.toggle("liked", isLiked);
+        btn.setAttribute("aria-pressed", String(isLiked));
+        btn.title = isLiked ? t("play.liked_track") : t("play.like_track");
+        btn.setAttribute("aria-label", btn.title);
+        btn.innerHTML = icon(isLiked ? "heartFilled" : "heart");
+        if (uri) btn.dataset.likeUri = uri;
+    }
+
+    async function toggleLikeTrack(uri, triggerBtn) {
+        if (!uri) return;
+        const nextLiked = !likedTrackUris.has(uri);
+        if (triggerBtn) triggerBtn.disabled = true;
+        clearError();
+        try {
+            const res = await fetch("/api/track/like", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ uri, liked: nextLiked, as_host: isHostMode }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                if (data.needs_reconnect) {
+                    showError(t("play.like_need_reconnect"));
+                } else if (data.needs_spotify) {
+                    showError(t("play.like_need_spotify"));
+                } else {
+                    showError(data.error || "Could not like track.");
+                }
+                return;
+            }
+            if (data.liked) {
+                likedTrackUris.add(uri);
+            } else {
+                likedTrackUris.delete(uri);
+            }
+            document.querySelectorAll(`[data-like-uri="${CSS.escape(uri)}"]`).forEach((b) => {
+                syncLikeButtonState(b, uri);
+            });
+            if (els.btnLikeTrack && lastState?.uri === uri) {
+                syncLikeButtonState(els.btnLikeTrack, uri);
+            }
+        } catch (err) {
+            console.error("Like track error:", err);
+            showError("Network error while liking track.");
+        } finally {
+            if (triggerBtn) triggerBtn.disabled = false;
+        }
+    }
+
+    function renderEndTracklist(container, tracklist) {
+        if (!container) return;
+        container.innerHTML = "";
+        if (!Array.isArray(tracklist) || tracklist.length === 0) {
+            container.hidden = true;
+            return;
+        }
+
+        const heading = document.createElement("h3");
+        heading.className = "end-stats-heading";
+        heading.textContent = t("play.tracklist_title", { n: tracklist.length });
+        container.appendChild(heading);
+
+        const list = document.createElement("div");
+        list.className = "tracklist-list";
+
+        for (const item of tracklist) {
+            const row = document.createElement("div");
+            row.className = "tracklist-row";
+
+            const idxEl = document.createElement("span");
+            idxEl.className = "tracklist-index";
+            idxEl.textContent = String(item.index ?? "");
+
+            const cover = document.createElement("img");
+            cover.className = "tracklist-cover";
+            cover.src = item.image || PLACEHOLDER_ART;
+            cover.alt = "";
+            cover.loading = "lazy";
+
+            const info = document.createElement("div");
+            info.className = "tracklist-info";
+
+            const url = spotifyTrackUrl(item.uri);
+            const titleEl = document.createElement(url ? "a" : "div");
+            titleEl.className = "tracklist-title";
+            titleEl.textContent = item.title || "";
+            if (url) {
+                titleEl.href = url;
+                titleEl.target = "_blank";
+                titleEl.rel = "noopener noreferrer";
+            }
+
+            const artistEl = document.createElement("div");
+            artistEl.className = "tracklist-artist";
+            artistEl.textContent = item.artist || "";
+
+            info.append(titleEl, artistEl);
+
+            const right = document.createElement("div");
+            right.className = "tracklist-right";
+
+            if (item.owner) {
+                const ownerPill = document.createElement("span");
+                ownerPill.className = "tracklist-owner";
+                ownerPill.textContent = item.owner;
+                right.appendChild(ownerPill);
+            }
+
+            if (item.uri) {
+                const likeBtn = document.createElement("button");
+                likeBtn.type = "button";
+                likeBtn.className = "secondary like-track-btn tracklist-like-btn icon-btn";
+                syncLikeButtonState(likeBtn, item.uri);
+                likeBtn.addEventListener("click", () => toggleLikeTrack(item.uri, likeBtn));
+                right.appendChild(likeBtn);
+            }
+
+            row.append(idxEl, cover, info, right);
+            list.appendChild(row);
+        }
+
+        container.appendChild(list);
+        container.hidden = false;
+    }
+
     function renderSummaryChips(state, showSongChoice, showArtistChoice) {
         els.pSummaryChips.innerHTML = "";
         const addChip = (icoName, label, isCorrect, pts, detail) => {
@@ -520,11 +706,14 @@
         }
     }
 
-    function createChoiceButton(label, { locked, selected, correct, wrong, onClick }) {
+    function createChoiceButton(label, { locked, selected, correct, wrong, onClick, tooltip }) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "choice-btn";
         btn.disabled = locked;
+        if (tooltip && tooltip !== label) {
+            btn.title = tooltip;
+        }
 
         const textSpan = document.createElement("span");
         textSpan.textContent = label;
@@ -679,15 +868,46 @@
             return;
         }
         if (state.finished) {
-            stopPolling();
+            clearRoundTransition();
+            if (pollIntervalMs !== 2500 || !pollTimer) {
+                startPolling(2500);
+            }
             showScreen("finished");
-            renderLeaderboard(els.pFinalLeaderboard, state.leaderboard || []);
-            renderEndStats(els.pFinalStats, state.stats);
+            const finKey = JSON.stringify([
+                state.game_id,
+                state.leaderboard || [],
+                state.stats || null,
+                (state.tracklist || []).length,
+            ]);
+            if (finKey !== lastFinishedKey) {
+                lastFinishedKey = finKey;
+                renderLeaderboard(els.pFinalLeaderboard, state.leaderboard || []);
+                renderEndStats(els.pFinalStats, state.stats);
+                renderEndTracklist(els.pFinalTracklist, state.tracklist || []);
+            }
+            if (els.btnReplaySame) {
+                els.btnReplaySame.hidden = !(isHostMode && state.can_replay);
+            }
             if (!finishedConfettiFired && window.SRConfetti) {
                 finishedConfettiFired = true;
                 window.SRConfetti.launch({ count: 85, durationMs: 2800, originY: 0.25 });
             }
             return;
+        }
+
+        if (pollIntervalMs !== 1000 && pollTimer) {
+            startPolling(1000);
+        }
+        if (typeof state.game_id === "number" && lastGameId !== null && state.game_id !== lastGameId) {
+            lastRoundIndex = null;
+            lastScoreValue = null;
+            wasRoundRevealed = false;
+            roundConfettiIndex = null;
+            choicesExpandedAfterReveal = false;
+            resetRenderCaches();
+        }
+        if (typeof state.game_id === "number") {
+            lastGameId = state.game_id;
         }
 
         finishedConfettiFired = false;
@@ -703,6 +923,7 @@
 
         const isNewRound = state.index !== lastRoundIndex;
         if (isNewRound) {
+            const hadPreviousRound = lastRoundIndex !== null;
             lastRoundIndex = state.index;
             wasRoundRevealed = false;
             choicesExpandedAfterReveal = false;
@@ -711,6 +932,14 @@
             els.lyricsModal.hidden = true;
             els.pLyricsBox.textContent = "";
             els.pLyricsBox.dataset.loadedIndex = "";
+            const hasAnyVote = Boolean(
+                state.my_owner_vote || state.my_song_vote || state.my_artist_vote
+            );
+            if (hadPreviousRound && !state.revealed && !hasAnyVote) {
+                triggerRoundTransition();
+            } else {
+                clearRoundTransition();
+            }
         }
 
         // Reveal countdown
@@ -784,18 +1013,20 @@
                 lastSongChoicesKey = songKey;
                 els.pSongChoices.innerHTML = "";
                 applyGridLayout(els.pSongChoices, options.length);
+                const displayLabels = buildChoiceDisplayLabels(options);
 
-                for (const titleOption of options) {
+                options.forEach((titleOption, optIdx) => {
                     els.pSongChoices.appendChild(
-                        createChoiceButton(titleOption, {
+                        createChoiceButton(displayLabels[optIdx], {
                             locked: songLocked,
                             selected: state.my_song_vote === titleOption,
                             correct: state.revealed && titleOption === correctOption,
                             wrong: state.revealed && state.my_song_vote === titleOption && titleOption !== correctOption,
+                            tooltip: titleOption,
                             onClick: () => submitVote(titleOption, "song"),
                         })
                     );
-                }
+                });
             }
         }
 
@@ -865,15 +1096,21 @@
             }
         }
 
-        // Collapse grids after reveal so score + leaderboard fit on 1 screen without scrolling!
-        els.pGridsWrapper.hidden = state.revealed && !choicesExpandedAfterReveal;
+        // Brief 2s loading guard between rounds to prevent accidental misclicks on skip
+        const inTransitionGuard = !state.revealed && Date.now() < roundTransitionUntil;
+        if (els.pRoundLoading) {
+            els.pRoundLoading.hidden = !inTransitionGuard;
+        }
+
+        // Collapse grids during transition guard or after reveal so score + leaderboard fit on 1 screen!
+        els.pGridsWrapper.hidden = inTransitionGuard || (state.revealed && !choicesExpandedAfterReveal);
 
         const allMyDone =
             (!state.guess_owner || hasOwnerVote) &&
             (!showSongChoice || hasSongVote) &&
             (!showArtistChoice || hasArtistVote);
 
-        if (!state.revealed) {
+        if (!state.revealed && !inTransitionGuard) {
             els.pVoteStatus.textContent = allMyDone
                 ? t("play.all_locked", { v: state.votes_count, j: state.joined_count })
                 : t("play.waiting_votes", { v: state.votes_count, j: state.joined_count });
@@ -894,6 +1131,13 @@
             els.btnVoteSkipLabel.textContent = votedSkip
                 ? t("play.skip_voted", { v: skipVotes, n: skipNeeded })
                 : t("play.vote_skip", { v: skipVotes, n: skipNeeded });
+        }
+
+        if (els.btnLikeTrack && state.revealed) {
+            els.btnLikeTrack.hidden = !state.uri;
+            if (state.uri) {
+                syncLikeButtonState(els.btnLikeTrack, state.uri);
+            }
         }
 
         // Reveal banner + summary chips + leaderboard
@@ -978,10 +1222,11 @@
         }
     }
 
-    function startPolling() {
+    function startPolling(intervalMs = 1000) {
         stopPolling();
+        pollIntervalMs = intervalMs;
         pollState();
-        pollTimer = setInterval(pollState, 1000);
+        pollTimer = setInterval(pollState, intervalMs);
     }
 
     // Event bindings
@@ -1028,6 +1273,36 @@
             console.error("Skip vote error:", err);
             showError("Network error while voting skip.");
             els.btnVoteSkip.disabled = false;
+        }
+    });
+
+    els.btnLikeTrack?.addEventListener("click", () => {
+        if (lastState && lastState.uri) {
+            toggleLikeTrack(lastState.uri, els.btnLikeTrack);
+        }
+    });
+
+    els.btnReplaySame?.addEventListener("click", async () => {
+        if (!els.btnReplaySame || els.btnReplaySame.disabled) return;
+        els.btnReplaySame.disabled = true;
+        const labelSpan = els.btnReplaySame.querySelector("span");
+        if (labelSpan) labelSpan.textContent = t("host.replaying");
+        clearError();
+        try {
+            const res = await fetch("/api/replay", { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) {
+                showError(data.error || "Could not replay game.");
+                return;
+            }
+            window.dispatchEvent(new CustomEvent("sr:replayed"));
+            startPolling(1000);
+        } catch (err) {
+            console.error("Replay error:", err);
+            showError("Network error while starting replay.");
+        } finally {
+            els.btnReplaySame.disabled = false;
+            if (labelSpan) labelSpan.textContent = t("host.replay_same");
         }
     });
 
@@ -1206,7 +1481,7 @@
                 els.playerBadgeText.textContent = `${playerName} · ${activeRoom}`;
                 els.playerBadge.hidden = false;
                 renderPlayState(state);
-                if (!state.finished) startPolling();
+                startPolling(state.finished ? 2500 : 1000);
                 return;
             }
             clearSession();

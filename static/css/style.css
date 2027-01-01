@@ -3414,6 +3414,229 @@ input:focus,
     z-index: 3000;
 }
 
+/* ==========================================================================
+   Like Track Button, End-of-Game Tracklist & Replay Actions
+   ========================================================================== */
+
+.like-track-btn {
+    flex: 0 0 auto;
+    min-width: 44px;
+    padding: 12px 13px;
+    border-radius: 10px;
+    color: var(--text-muted);
+    touch-action: manipulation;
+}
+
+.like-track-btn:hover:not(:disabled) {
+    color: #f43f5e;
+    border-color: rgba(244, 63, 94, 0.45);
+}
+
+.like-track-btn.liked {
+    color: #1ed760;
+    border-color: rgba(29, 185, 84, 0.6);
+    background-color: rgba(29, 185, 84, 0.16);
+    animation: heartPop 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@keyframes heartPop {
+    0% {
+        transform: scale(0.86);
+    }
+    55% {
+        transform: scale(1.14);
+    }
+    100% {
+        transform: scale(1);
+    }
+}
+
+.lyrics-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+}
+
+.end-actions-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 20px;
+}
+
+.end-actions-stack .start-game-btn {
+    width: 100%;
+    margin-top: 0;
+}
+
+.end-tracklist-section {
+    margin-top: 20px;
+    text-align: left;
+}
+
+.tracklist-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 360px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+.tracklist-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(20, 22, 27, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.tracklist-index {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    min-width: 20px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.tracklist-cover {
+    width: 38px;
+    height: 38px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background-color: var(--surface-dark);
+}
+
+.tracklist-info {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.tracklist-title {
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text);
+    text-decoration: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+a.tracklist-title:hover {
+    color: var(--accent-hover);
+    text-decoration: underline;
+}
+
+.tracklist-artist {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tracklist-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.tracklist-owner {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background-color: rgba(29, 185, 84, 0.14);
+    border: 1px solid rgba(29, 185, 84, 0.35);
+    color: #b7f5cd;
+    max-width: 110px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tracklist-like-btn {
+    min-width: 32px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border-radius: 8px;
+}
+
+.tracklist-like-btn .ico {
+    width: 14px;
+    height: 14px;
+}
+
+@media (max-width: 480px) {
+    .tracklist-index {
+        display: none;
+    }
+
+    .tracklist-owner {
+        max-width: 82px;
+    }
+}
+
+/* Brief Round Transition Loading Box (anti-misclick on skip) */
+.round-loading-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 36px 18px;
+    margin: 12px 0 6px;
+    border-radius: 14px;
+    background: rgba(20, 22, 27, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    text-align: center;
+}
+
+.round-loading-text {
+    margin: 0;
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--text-muted);
+}
+
+.round-loading-track {
+    width: min(220px, 75%);
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+}
+
+.round-loading-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent) 0%, #4ade80 100%);
+}
+
+.round-loading-fill.animate {
+    animation: roundLoadFill 2s linear forwards;
+}
+
+@keyframes roundLoadFill {
+    from {
+        width: 0%;
+    }
+    to {
+        width: 100%;
+    }
+}
+
 /* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
     *,

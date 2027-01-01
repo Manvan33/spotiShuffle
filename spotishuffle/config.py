@@ -19,10 +19,12 @@ class Config:
 
     spotify_scope: str = (
         "user-modify-playback-state user-read-playback-state "
-        "playlist-read-private playlist-read-collaborative user-library-read user-top-read"
+        "playlist-read-private playlist-read-collaborative user-library-read "
+        "user-library-modify user-top-read"
     )
     player_spotify_scope: str = (
-        "playlist-read-private playlist-read-collaborative user-library-read user-top-read"
+        "playlist-read-private playlist-read-collaborative user-library-read "
+        "user-library-modify user-top-read"
     )
     spotify_redirect_uri: str = os.getenv(
         "SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"

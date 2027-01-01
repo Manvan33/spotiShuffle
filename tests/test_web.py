@@ -609,6 +609,53 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(gm.current_index, 2)
         self.spotify.start_playback.assert_called()
 
+    def test_replay_and_like_track_endpoints(self) -> None:
+        from spotishuffle.spotify_client import SpotifyService
+
+        self.spotify.extract_track_id.side_effect = SpotifyService.extract_track_id
+        songs = [
+            Song(player="Alice", title=f"Track {i}", artist=f"Artist {i}", uri=f"spotify:track:abc{i}")
+            for i in range(4)
+        ]
+        self.game.start_new_game({"Alice": "u1"}, songs, songs_per_player=2)
+
+        # Replay without errors picks new tracks and starts playback
+        replay_res = self.client.post("/api/replay")
+        self.assertEqual(replay_res.status_code, 200)
+        replay_data = replay_res.get_json()
+        self.assertEqual(replay_data["total"], 2)
+        self.assertEqual(replay_data["new_tracks_count"], 2)
+
+        # Invalid URI rejected with 400
+        bad = self.client.post("/api/track/like", json={"uri": "not-a-uri", "as_host": True})
+        self.assertEqual(bad.status_code, 400)
+
+        # Player without Spotify session gets 401 needs_spotify
+        unauth = self.client.post(
+            "/api/track/like",
+            json={"uri": "spotify:track:abc0", "liked": True, "as_host": False},
+        )
+        self.assertEqual(unauth.status_code, 401)
+        self.assertTrue(unauth.get_json()["needs_spotify"])
+
+        # Host with cached token can like & unlike
+        self.spotify.has_cached_token.return_value = True
+        like_res = self.client.post(
+            "/api/track/like",
+            json={"uri": "spotify:track:abc0", "liked": True, "as_host": True},
+        )
+        self.assertEqual(like_res.status_code, 200)
+        self.assertTrue(like_res.get_json()["liked"])
+        self.spotify.save_track.assert_called_once_with("spotify:track:abc0", token_info=None)
+
+        unlike_res = self.client.post(
+            "/api/track/like",
+            json={"uri": "spotify:track:abc0", "liked": False, "as_host": True},
+        )
+        self.assertEqual(unlike_res.status_code, 200)
+        self.assertFalse(unlike_res.get_json()["liked"])
+        self.spotify.remove_saved_track.assert_called_once_with("spotify:track:abc0", token_info=None)
+
 
 if __name__ == "__main__":
     unittest.main()

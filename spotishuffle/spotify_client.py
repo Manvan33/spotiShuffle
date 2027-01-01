@@ -328,6 +328,40 @@ class SpotifyService:
     def current_playback(self) -> dict[str, Any] | None:
         return self.client.current_playback()
 
+    @staticmethod
+    def extract_track_id(track_uri: str) -> str | None:
+        """Extract a Spotify track ID from a spotify:track:<id> URI or open.spotify.com URL."""
+        raw = (track_uri or "").strip()
+        if raw.startswith("spotify:track:"):
+            track_id = raw.split(":", 2)[2].strip()
+            return track_id or None
+        parsed = urlparse(raw)
+        if parsed.hostname and "spotify.com" in parsed.hostname:
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2 and parts[-2] == "track":
+                return parts[-1]
+        return None
+
+    def save_track(
+        self, track_uri: str, *, token_info: dict[str, Any] | None = None
+    ) -> None:
+        """Add a track to the authenticated user's Spotify Liked Songs."""
+        track_id = self.extract_track_id(track_uri)
+        if not track_id:
+            raise ValueError("Invalid Spotify track URI.")
+        user_client = self.client_from_token(token_info) if token_info else self.client
+        user_client.current_user_saved_tracks_add([track_id])
+
+    def remove_saved_track(
+        self, track_uri: str, *, token_info: dict[str, Any] | None = None
+    ) -> None:
+        """Remove a track from the authenticated user's Spotify Liked Songs."""
+        track_id = self.extract_track_id(track_uri)
+        if not track_id:
+            raise ValueError("Invalid Spotify track URI.")
+        user_client = self.client_from_token(token_info) if token_info else self.client
+        user_client.current_user_saved_tracks_delete([track_id])
+
     def get_preferred_device_id(self) -> str | None:
         """Return the active Spotify Connect device id, or the best available fallback."""
         try:

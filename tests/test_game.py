@@ -497,6 +497,73 @@ class TestGameManager(unittest.TestCase):
         self.assertEqual(by_id["best_fan"]["vars"]["n"], 2)
         self.assertEqual(by_id["open_book"]["player"], "Alice")
 
+    def test_replay_prefers_unplayed_songs_and_exposes_tracklist(self) -> None:
+        gm = GameManager(rng=random.Random(7))
+        songs = [
+            Song(player="Alice", title=f"A{i}", artist=f"ArtA{i}", uri=f"spotify:track:a{i}")
+            for i in range(6)
+        ] + [
+            Song(player="Bob", title=f"B{i}", artist=f"ArtB{i}", uri=f"spotify:track:b{i}")
+            for i in range(6)
+        ]
+        gm.start_new_game(
+            {"Alice": "u1", "Bob": "u2"},
+            songs,
+            guess_owner=True,
+            guess_song=True,
+            songs_per_player=2,
+        )
+        room = gm.room_code
+        first_game_id = gm.get_current_payload()["game_id"]
+        alice_join, _ = gm.join_player(room, "Alice")
+        alice_tok = alice_join["token"]
+
+        # URI is hidden before reveal, exposed after reveal
+        pre_state, _ = gm.get_player_state(room, alice_tok)
+        self.assertNotIn("uri", pre_state)
+        gm.reveal_round()
+        post_state, _ = gm.get_player_state(room, alice_tok)
+        self.assertIn("uri", post_state)
+
+        first_game_uris: list[str] = []
+        while True:
+            cur = gm.get_current_song()
+            if cur is None:
+                break
+            first_game_uris.append(cur.uri)
+            gm.reveal_round()
+            gm.advance()
+
+        self.assertEqual(len(first_game_uris), 4)
+        finished_state, _ = gm.get_player_state(room, alice_tok)
+        self.assertTrue(finished_state["finished"])
+        self.assertTrue(finished_state["can_replay"])
+        self.assertEqual([t["uri"] for t in finished_state["tracklist"]], first_game_uris)
+        self.assertTrue(all(t["owner"] in {"Alice", "Bob"} for t in finished_state["tracklist"]))
+
+        # Replay keeps room & joined players, resets scores, and picks completely different songs
+        replay_info, err = gm.replay_with_new_songs()
+        self.assertIsNone(err)
+        self.assertEqual(replay_info["room_code"], room)
+        self.assertGreater(replay_info["game_id"], first_game_id)
+        self.assertEqual(replay_info["total"], 4)
+        self.assertEqual(replay_info["new_tracks_count"], 4)
+
+        replayed_state, err = gm.get_player_state(room, alice_tok)
+        self.assertIsNone(err)
+        self.assertFalse(replayed_state["finished"])
+        self.assertEqual(replayed_state["my_score"], 0)
+        self.assertEqual(replayed_state["index"], 1)
+
+        second_game_uris: list[str] = []
+        while True:
+            cur = gm.get_current_song()
+            if cur is None:
+                break
+            second_game_uris.append(cur.uri)
+            gm.advance()
+        self.assertEqual(set(first_game_uris) & set(second_game_uris), set())
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

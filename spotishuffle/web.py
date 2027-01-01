@@ -1079,6 +1079,62 @@ def create_app(
         enabled = bool(data.get("enabled", False))
         return jsonify(gm.set_auto_reveal(enabled))
 
+    @app.route("/api/replay", methods=["POST"])
+    def api_replay():
+        payload, err = gm.replay_with_new_songs()
+        if err or payload is None:
+            return jsonify({"error": err or "Could not replay game."}), 400
+        supervisor.note_transition()
+        try:
+            _start_current_song_playback()
+        except Exception as exc:
+            logger.debug("Playback start on replay skipped: %s", exc)
+        return jsonify(payload)
+
+    @app.route("/api/track/like", methods=["POST"])
+    def api_track_like():
+        data = request.get_json(silent=True) or {}
+        uri = str(data.get("uri") or "").strip()
+        liked = bool(data.get("liked", True))
+        as_host = bool(data.get("as_host", False))
+
+        if not uri or not sp.extract_track_id(uri):
+            return jsonify({"error": "Invalid Spotify track URI."}), 400
+
+        oauth_id = session.get("spotify_oauth_id")
+        token_info, _ = _get_fresh_player_token(oauth_id)
+
+        if token_info is None:
+            if as_host and sp.has_cached_token():
+                token_info = None
+            else:
+                return jsonify(
+                    {
+                        "error": "Connect your Spotify account to like tracks.",
+                        "needs_spotify": True,
+                    }
+                ), 401
+
+        try:
+            if liked:
+                sp.save_track(uri, token_info=token_info)
+            else:
+                sp.remove_saved_track(uri, token_info=token_info)
+            return jsonify({"liked": liked, "uri": uri})
+        except SpotifyException as exc:
+            logger.warning("Spotify save/remove track error: %s", exc)
+            if exc.http_status in {401, 403}:
+                return jsonify(
+                    {
+                        "error": "Reconnect Spotify to allow liking tracks.",
+                        "needs_reconnect": True,
+                    }
+                ), 403
+            return jsonify({"error": "Could not update Spotify Liked Songs."}), 502
+        except Exception as exc:
+            logger.warning("Unexpected track like error: %s", exc)
+            return jsonify({"error": "Could not update Spotify Liked Songs."}), 500
+
     @app.route("/api/lyrics")
     def api_lyrics():
         song = gm.get_current_song()

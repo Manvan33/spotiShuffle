@@ -78,10 +78,19 @@ def sample_songs_per_player(
     songs: list[Song],
     max_per_player: int | None,
     rng: random.Random,
+    exclude_uris: set[str] | None = None,
 ) -> list[Song]:
-    """Randomly cap each player's contribution to at most max_per_player artist-diverse tracks."""
+    """Randomly cap each player's contribution to at most max_per_player artist-diverse tracks.
+
+    When `exclude_uris` is provided, unplayed tracks are preferred first and previously played
+    tracks are only used to top up when a player does not have enough unplayed tracks left.
+    """
+    excluded = exclude_uris or set()
     if max_per_player is None or max_per_player <= 0:
-        return list(songs)
+        if not excluded:
+            return list(songs)
+        fresh = [s for s in songs if s.uri not in excluded]
+        return fresh if fresh else list(songs)
 
     by_player: dict[str, list[Song]] = {}
     seen_per_player: dict[str, set[str]] = {}
@@ -95,7 +104,15 @@ def sample_songs_per_player(
 
     sampled: list[Song] = []
     for player_songs in by_player.values():
-        sampled.extend(_sample_diverse_songs(player_songs, max_per_player, rng))
+        if not excluded:
+            sampled.extend(_sample_diverse_songs(player_songs, max_per_player, rng))
+            continue
+        fresh = [s for s in player_songs if s.uri not in excluded]
+        older = [s for s in player_songs if s.uri in excluded]
+        picked = _sample_diverse_songs(fresh, max_per_player, rng)
+        if len(picked) < max_per_player and older:
+            picked.extend(_sample_diverse_songs(older, max_per_player - len(picked), rng))
+        sampled.extend(picked)
     return sampled
 
 
@@ -198,7 +215,10 @@ class GameManager:
         self._scoring_window_seconds = max(1.0, float(scoring_window_seconds))
 
         self._songs: list[Song] = []
+        self._raw_songs: list[Song] = []
         self._distractor_pool: list[Song] = []
+        self._previously_played_uris: set[str] = set()
+        self._game_id: int = 0
         self._current_index: int = 0
         self._players: dict[str, str] = {}
         self._scores: dict[str, int] = {}
@@ -343,7 +363,10 @@ class GameManager:
             self._players = dict(players)
             self._scores = {name: 0 for name in players}
             self._songs = shuffled
+            self._raw_songs = list(songs)
             self._distractor_pool = full_pool
+            self._previously_played_uris = set()
+            self._game_id += 1
             self._current_index = 0
             self._last_queued_index = -1
             self._guess_owner = bool(guess_owner)
@@ -372,6 +395,62 @@ class GameManager:
                 self._lobby_players = {}
 
             self._reset_round_locked()
+
+    def replay_with_new_songs(self) -> tuple[dict[str, Any] | None, str | None]:
+        """Start a fresh game using the same playlists/players/room while prioritizing unplayed tracks."""
+        with self._lock:
+            if not self._raw_songs or not self._players:
+                return None, "No previous playlists available to replay."
+
+            for song in self._songs:
+                self._previously_played_uris.add(song.uri)
+
+            prev_uris = set(self._previously_played_uris)
+            has_unplayed = any(s.uri not in prev_uris for s in self._raw_songs)
+            if not has_unplayed:
+                self._previously_played_uris = set()
+                prev_uris = set()
+
+            sampled = sample_songs_per_player(
+                self._raw_songs,
+                self._songs_per_player,
+                self._rng,
+                exclude_uris=prev_uris,
+            )
+            shuffled = deduplicate_songs(sampled)
+            self._rng.shuffle(shuffled)
+
+            new_tracks_count = sum(1 for s in shuffled if s.uri not in prev_uris)
+            self._songs = shuffled
+            self._scores = {name: 0 for name in self._players}
+            self._current_index = 0
+            self._last_queued_index = -1
+            self._round_history = {}
+            self._game_started = True
+            self._game_id += 1
+            self._reset_round_locked()
+
+            return {
+                "room_code": self._room_code,
+                "game_id": self._game_id,
+                "total": len(shuffled),
+                "new_tracks_count": new_tracks_count,
+            }, None
+
+    def _build_played_tracklist_locked(self) -> list[dict[str, Any]]:
+        """Return the ordered list of tracks played in the game with their owners."""
+        return [
+            {
+                "index": idx + 1,
+                "title": song.title,
+                "artist": song.artist,
+                "owner": song.player,
+                "owners": list(song.owners),
+                "image": song.image,
+                "uri": song.uri,
+            }
+            for idx, song in enumerate(self._songs)
+        ]
 
     @property
     def game_started(self) -> bool:
@@ -555,10 +634,13 @@ class GameManager:
             if not self._songs or self._current_index >= len(self._songs):
                 return {
                     "finished": True,
+                    "game_id": self._game_id,
                     "room_code": self._room_code,
                     "guess_owner": self._guess_owner,
                     "guess_song": self._guess_song,
+                    "can_replay": bool(self._raw_songs),
                     "stats": self._compute_game_stats_locked(),
+                    "tracklist": self._build_played_tracklist_locked(),
                 }
 
             song = self._songs[self._current_index]
@@ -571,6 +653,7 @@ class GameManager:
 
             return {
                 "finished": False,
+                "game_id": self._game_id,
                 "room_code": self._room_code,
                 "guess_owner": self._guess_owner,
                 "guess_song": self._guess_song,
@@ -1249,6 +1332,7 @@ class GameManager:
             finished = bool(self._game_started and self._songs and self._current_index >= len(self._songs))
             state: dict[str, Any] = {
                 "room_code": self._room_code,
+                "game_id": self._game_id,
                 "current_index": self._current_index,
                 "finished": finished,
                 "guess_owner": self._guess_owner,
@@ -1325,11 +1409,14 @@ class GameManager:
             if not self._songs or self._current_index >= len(self._songs):
                 return {
                     "finished": True,
+                    "game_id": self._game_id,
                     "room_code": self._room_code,
                     "me": voter,
                     "my_score": self._scores.get(voter, 0),
+                    "can_replay": bool(self._raw_songs),
                     "leaderboard": leaderboard,
                     "stats": self._compute_game_stats_locked(),
+                    "tracklist": self._build_played_tracklist_locked(),
                 }, None
 
             song = self._songs[self._current_index]
@@ -1340,6 +1427,7 @@ class GameManager:
 
             payload: dict[str, Any] = {
                 "finished": False,
+                "game_id": self._game_id,
                 "room_code": self._room_code,
                 "me": voter,
                 "my_score": self._scores.get(voter, 0),
@@ -1377,6 +1465,7 @@ class GameManager:
                 artist_pts = my_artist["points"] if my_artist else 0
                 payload["owner"] = song.player
                 payload["owners"] = list(song.owners)
+                payload["uri"] = song.uri
                 payload["expected_song_option"] = (
                     format_song_combined(song)
                     if self._song_mode == "both_combined"

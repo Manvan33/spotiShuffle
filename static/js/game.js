@@ -30,6 +30,10 @@
         songContent: document.getElementById("song-content"),
         finishedContent: document.getElementById("finished-content"),
         hostFinalStats: document.getElementById("host-final-stats"),
+        hostFinalTracklist: document.getElementById("host-final-tracklist"),
+        btnHostReplay: document.getElementById("btn-host-replay"),
+        btnHostLike: document.getElementById("btn-host-like"),
+        btnHostLikeLabel: document.getElementById("btn-host-like-label"),
         albumArt: document.getElementById("album-art"),
         songTitle: document.getElementById("song-title"),
         songArtist: document.getElementById("song-artist"),
@@ -64,6 +68,143 @@
 
     let isAdminOpen = false;
     let lastFinishedStats = null;
+    let lastFinishedTracklist = null;
+    const hostLikedUris = new Set();
+
+    function spotifyTrackUrl(uri) {
+        if (!uri || typeof uri !== "string") return null;
+        const m = uri.match(/^spotify:track:([A-Za-z0-9]+)$/);
+        return m ? `https://open.spotify.com/track/${m[1]}` : null;
+    }
+
+    function syncHostLikeButton(btn, uri, withLabel = false) {
+        if (!btn) return;
+        const isLiked = Boolean(uri && hostLikedUris.has(uri));
+        btn.classList.toggle("liked", isLiked);
+        btn.setAttribute("aria-pressed", String(isLiked));
+        const titleText = isLiked ? t("play.liked_track") : t("play.like_track");
+        btn.title = titleText;
+        btn.setAttribute("aria-label", titleText);
+        if (withLabel) {
+            btn.innerHTML = `${icon(isLiked ? "heartFilled" : "heart")}<span>${titleText}</span>`;
+        } else {
+            btn.innerHTML = icon(isLiked ? "heartFilled" : "heart");
+        }
+        if (uri) btn.dataset.hostLikeUri = uri;
+    }
+
+    async function toggleHostLike(uri, triggerBtn, withLabel = false) {
+        if (!uri) return;
+        const nextLiked = !hostLikedUris.has(uri);
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+            const res = await fetch("/api/track/like", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ uri, liked: nextLiked, as_host: true }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                if (data.needs_reconnect) {
+                    showToast(t("play.like_need_reconnect"));
+                } else if (data.needs_spotify) {
+                    showToast(t("play.like_need_spotify"));
+                } else {
+                    showToast(data.error || "Could not like track.");
+                }
+                return;
+            }
+            if (data.liked) {
+                hostLikedUris.add(uri);
+            } else {
+                hostLikedUris.delete(uri);
+            }
+            if (els.btnHostLike && currentSongData?.uri === uri) {
+                syncHostLikeButton(els.btnHostLike, uri, true);
+            }
+            document.querySelectorAll(`[data-host-like-uri="${CSS.escape(uri)}"]`).forEach((b) => {
+                syncHostLikeButton(b, uri, b === els.btnHostLike);
+            });
+        } catch (err) {
+            console.error("Host like error:", err);
+            showToast("Network error while liking track.");
+        } finally {
+            if (triggerBtn) triggerBtn.disabled = false;
+        }
+    }
+
+    function renderHostEndTracklist(tracklist) {
+        lastFinishedTracklist = Array.isArray(tracklist) ? tracklist : null;
+        const container = els.hostFinalTracklist;
+        if (!container) return;
+        container.innerHTML = "";
+        if (!lastFinishedTracklist || lastFinishedTracklist.length === 0) {
+            container.hidden = true;
+            return;
+        }
+
+        const heading = document.createElement("h3");
+        heading.className = "end-stats-heading";
+        heading.textContent = t("play.tracklist_title", { n: lastFinishedTracklist.length });
+        container.appendChild(heading);
+
+        const list = document.createElement("div");
+        list.className = "tracklist-list";
+        for (const item of lastFinishedTracklist) {
+            const row = document.createElement("div");
+            row.className = "tracklist-row";
+
+            const idxEl = document.createElement("span");
+            idxEl.className = "tracklist-index";
+            idxEl.textContent = String(item.index ?? "");
+
+            const cover = document.createElement("img");
+            cover.className = "tracklist-cover";
+            cover.src = item.image || PLACEHOLDER_ART;
+            cover.alt = "";
+            cover.loading = "lazy";
+
+            const info = document.createElement("div");
+            info.className = "tracklist-info";
+
+            const url = spotifyTrackUrl(item.uri);
+            const titleEl = document.createElement(url ? "a" : "div");
+            titleEl.className = "tracklist-title";
+            titleEl.textContent = item.title || "";
+            if (url) {
+                titleEl.href = url;
+                titleEl.target = "_blank";
+                titleEl.rel = "noopener noreferrer";
+            }
+
+            const artistEl = document.createElement("div");
+            artistEl.className = "tracklist-artist";
+            artistEl.textContent = item.artist || "";
+            info.append(titleEl, artistEl);
+
+            const right = document.createElement("div");
+            right.className = "tracklist-right";
+            if (item.owner) {
+                const ownerPill = document.createElement("span");
+                ownerPill.className = "tracklist-owner";
+                ownerPill.textContent = item.owner;
+                right.appendChild(ownerPill);
+            }
+            if (item.uri) {
+                const likeBtn = document.createElement("button");
+                likeBtn.type = "button";
+                likeBtn.className = "secondary like-track-btn tracklist-like-btn icon-btn";
+                syncHostLikeButton(likeBtn, item.uri, false);
+                likeBtn.addEventListener("click", () => toggleHostLike(item.uri, likeBtn, false));
+                right.appendChild(likeBtn);
+            }
+
+            row.append(idxEl, cover, info, right);
+            list.appendChild(row);
+        }
+        container.appendChild(list);
+        container.hidden = false;
+    }
 
     function setAdminOpen(open) {
         isAdminOpen = Boolean(open);
@@ -293,6 +434,10 @@
             els.songContent.style.display = "none";
             els.finishedContent.style.display = "block";
             renderHostEndStats(data.stats);
+            renderHostEndTracklist(data.tracklist || []);
+            if (els.btnHostReplay) {
+                els.btnHostReplay.hidden = !data.can_replay;
+            }
             if (isAdminOpen && window.SRConfetti) {
                 window.SRConfetti.launch({ count: 85, durationMs: 2800, originY: 0.25 });
             }
@@ -320,6 +465,9 @@
         els.btnPrev.disabled = !data.has_previous;
 
         els.playerBox.classList.toggle("visible", Boolean(data.revealed));
+        if (els.btnHostLike && data.uri) {
+            syncHostLikeButton(els.btnHostLike, data.uri, true);
+        }
         if (els.lyricsBox && els.btnLyricsLabel) {
             els.lyricsBox.hidden = true;
             els.lyricsBox.textContent = "";
@@ -630,6 +778,38 @@
     els.btnAutoReveal.addEventListener("click", toggleAutoReveal);
     els.btnNext.addEventListener("click", () => nextSong(false));
 
+    els.btnHostLike?.addEventListener("click", () => {
+        if (currentSongData && currentSongData.uri) {
+            toggleHostLike(currentSongData.uri, els.btnHostLike, true);
+        }
+    });
+
+    els.btnHostReplay?.addEventListener("click", async () => {
+        if (!els.btnHostReplay || els.btnHostReplay.disabled) return;
+        els.btnHostReplay.disabled = true;
+        const labelSpan = els.btnHostReplay.querySelector("span");
+        if (labelSpan) labelSpan.textContent = t("host.replaying");
+        try {
+            const res = await fetch("/api/replay", { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) {
+                showToast(data.error || "Could not replay game.");
+                return;
+            }
+            await loadCurrentSong({ autoPlay: false });
+        } catch (err) {
+            console.error("Host replay error:", err);
+            showToast("Network error while starting replay.");
+        } finally {
+            els.btnHostReplay.disabled = false;
+            if (labelSpan) labelSpan.textContent = t("host.replay_same");
+        }
+    });
+
+    window.addEventListener("sr:replayed", () => {
+        loadCurrentSong({ autoPlay: false });
+    });
+
     els.btnLyrics?.addEventListener("click", async () => {
         if (!els.lyricsBox || !currentSongData) return;
         if (!els.lyricsBox.hidden) {
@@ -735,6 +915,12 @@
         }
         if (lastFinishedStats && els.finishedContent && !els.finishedContent.hidden) {
             renderHostEndStats(lastFinishedStats);
+        }
+        if (lastFinishedTracklist && els.finishedContent && !els.finishedContent.hidden) {
+            renderHostEndTracklist(lastFinishedTracklist);
+        }
+        if (els.btnHostLike && currentSongData?.uri) {
+            syncHostLikeButton(els.btnHostLike, currentSongData.uri, true);
         }
     });
 
