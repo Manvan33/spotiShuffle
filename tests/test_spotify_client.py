@@ -191,6 +191,59 @@ class TestSpotifyService(unittest.TestCase):
         self.assertEqual(len(status["devices"]), 2)
         self.assertEqual(status["active_device"]["name"], "Salon")
 
+    def test_fetch_playlist_enforces_max_fetch_and_require_public(self) -> None:
+        mock_client = MagicMock()
+        mock_client.playlist.return_value = {"public": False}
+
+        service = SpotifyService(client=mock_client)
+        with self.assertRaises(PermissionError):
+            service.fetch_playlist_songs(
+                "Guest",
+                "https://open.spotify.com/playlist/private1",
+                require_public=True,
+            )
+        mock_client.playlist.assert_called_once_with(
+            "https://open.spotify.com/playlist/private1", fields="public"
+        )
+        mock_client.playlist_items.assert_not_called()
+
+        mock_client.reset_mock()
+        mock_client.playlist.return_value = {"public": True}
+        mock_client.playlist_items.return_value = {
+            "items": [
+                {
+                    "track": {
+                        "name": "Track 1",
+                        "uri": "spotify:track:1",
+                        "is_local": False,
+                        "artists": [{"name": "A1"}],
+                        "album": {"images": []},
+                        "duration_ms": 100_000,
+                    }
+                },
+                {
+                    "track": {
+                        "name": "Track 2",
+                        "uri": "spotify:track:2",
+                        "is_local": False,
+                        "artists": [{"name": "A2"}],
+                        "album": {"images": []},
+                        "duration_ms": 100_000,
+                    }
+                },
+            ],
+            "next": "https://api.spotify.com/page2",
+        }
+        songs = service.fetch_playlist_songs(
+            "Guest",
+            "https://open.spotify.com/playlist/pub1",
+            require_public=True,
+            max_fetch=1,
+        )
+        self.assertEqual(len(songs), 1)
+        self.assertEqual(songs[0].uri, "spotify:track:1")
+        mock_client.next.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

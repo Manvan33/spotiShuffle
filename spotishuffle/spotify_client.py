@@ -235,6 +235,7 @@ class SpotifyService:
         token_info: dict[str, Any] | None = None,
         on_progress: Callable[[int], None] | None = None,
         max_fetch: int = 300,
+        require_public: bool = False,
     ) -> list[Song]:
         """Fetch playable tracks from a player's chosen source (playlist, liked songs, or top tracks)."""
         user_client = self.client_from_token(token_info) if token_info else self.client
@@ -251,7 +252,11 @@ class SpotifyService:
                             break
                 if on_progress is not None:
                     on_progress(len(songs))
-                results = user_client.next(results) if results.get("next") else None
+                results = (
+                    user_client.next(results)
+                    if len(songs) < max_fetch and results.get("next")
+                    else None
+                )
             return songs
 
         if source_type in {"top_short", "top_medium", "top_long"}:
@@ -278,16 +283,28 @@ class SpotifyService:
             return songs
 
         # Default: playlist_url or spotify_playlist
+        if require_public:
+            meta = user_client.playlist(source_value, fields="public") or {}
+            if meta.get("public") is False:
+                raise PermissionError(
+                    "Only public playlists can be loaded without connecting Spotify."
+                )
         songs = []
         results = user_client.playlist_items(source_value, additional_types=["track"])
-        while results:
+        while results and len(songs) < max_fetch:
             for item in results.get("items", []):
                 song = self._parse_track_item(player, item)
                 if song is not None:
                     songs.append(song)
+                    if len(songs) >= max_fetch:
+                        break
             if on_progress is not None:
                 on_progress(len(songs))
-            results = user_client.next(results) if results.get("next") else None
+            results = (
+                user_client.next(results)
+                if len(songs) < max_fetch and results.get("next")
+                else None
+            )
         return songs
 
     def fetch_playlist_songs(
@@ -297,14 +314,18 @@ class SpotifyService:
         on_progress: Callable[[int], None] | None = None,
         *,
         token_info: dict[str, Any] | None = None,
+        require_public: bool = False,
+        max_fetch: int = 300,
     ) -> list[Song]:
-        """Fetch all playable tracks from a Spotify playlist (handles pagination)."""
+        """Fetch playable tracks from a Spotify playlist (handles pagination, capped by max_fetch)."""
         return self.fetch_user_source_songs(
             player,
             "playlist_url",
             playlist_link,
             token_info=token_info,
             on_progress=on_progress,
+            max_fetch=max_fetch,
+            require_public=require_public,
         )
 
     @staticmethod

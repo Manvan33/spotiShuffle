@@ -388,11 +388,14 @@
 
     function setAmbientArt(imageUrl) {
         if (!els.ambientBackdrop) return;
-        const next = imageUrl || null;
-        if (next === lastAmbientArt) return;
-        lastAmbientArt = next;
-        if (next) {
-            els.ambientBackdrop.style.backgroundImage = `url("${next}")`;
+        const safeUrl =
+            typeof imageUrl === "string" && /^https:\/\/[^"'()\\\s]+$/.test(imageUrl)
+                ? imageUrl
+                : null;
+        if (safeUrl === lastAmbientArt) return;
+        lastAmbientArt = safeUrl;
+        if (safeUrl) {
+            els.ambientBackdrop.style.backgroundImage = `url("${safeUrl}")`;
             els.ambientBackdrop.classList.add("active");
         } else {
             els.ambientBackdrop.classList.remove("active");
@@ -1367,7 +1370,7 @@
         pollIntervalMs = intervalMs;
 
         if (typeof window.EventSource === "function") {
-            const url = `/api/room/${encodeURIComponent(activeRoom)}/stream?token=${encodeURIComponent(playerToken)}`;
+            const url = `/api/room/${encodeURIComponent(activeRoom)}/stream`;
             const es = new EventSource(url);
             eventSource = es;
 
@@ -1519,7 +1522,9 @@
         }
         els.pLyricsBox.textContent = t("host.loading_lyrics");
         try {
-            const res = await fetch("/api/lyrics");
+            const res = await fetch(`/api/room/${encodeURIComponent(activeRoom)}/lyrics`, {
+                headers: playerToken ? { "X-Player-Token": playerToken } : {},
+            });
             const data = await res.json();
             if (!res.ok) {
                 els.pLyricsBox.textContent = data.error || t("host.no_lyrics");

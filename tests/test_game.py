@@ -636,6 +636,59 @@ class TestGameManager(unittest.TestCase):
         gm.submit_vote(gm.room_code, bob_tok, "Bob", guess_type="owner")
         self.assertEqual(gm.get_host_round_state()["reveal_remaining_s"], 6)
 
+    def test_player_tokens_reject_client_chosen_fixation_and_cap_lobby(self) -> None:
+        from spotishuffle.game import MAX_LOBBY_PLAYERS
+
+        gm = GameManager()
+        code = gm.ensure_lobby()
+
+        # Client-chosen token is ignored when not previously issued by this room
+        reg, err = gm.register_lobby_player(
+            code,
+            "Alice",
+            "playlist_url",
+            "https://open.spotify.com/playlist/1",
+            "Alice PL",
+            existing_token="attacker-fixed-token",
+        )
+        self.assertIsNone(err)
+        self.assertNotEqual(reg["token"], "attacker-fixed-token")
+        self.assertFalse(gm.is_valid_player_token("attacker-fixed-token"))
+        self.assertTrue(gm.is_valid_player_token(reg["token"]))
+
+        # Existing issued token CAN be reused to update registration
+        reg_upd, err_upd = gm.register_lobby_player(
+            code,
+            "Alice",
+            "playlist_url",
+            "https://open.spotify.com/playlist/2",
+            "Alice PL 2",
+            existing_token=reg["token"],
+        )
+        self.assertIsNone(err_upd)
+        self.assertEqual(reg_upd["token"], reg["token"])
+
+        # Enforce MAX_LOBBY_PLAYERS cap
+        for i in range(1, MAX_LOBBY_PLAYERS):
+            _, e = gm.register_lobby_player(
+                code, f"P{i}", "playlist_url", f"https://open.spotify.com/playlist/{i}", f"PL {i}"
+            )
+            self.assertIsNone(e)
+        overflow, overflow_err = gm.register_lobby_player(
+            code, "Extra", "playlist_url", "https://open.spotify.com/playlist/x", "PL X"
+        )
+        self.assertIsNone(overflow)
+        self.assertIn("full", overflow_err.lower())
+
+        # join_player also rejects arbitrary client-chosen tokens
+        songs = [Song(player="Alice", title="T1", artist="A1", uri="spotify:track:1")]
+        gm.start_new_game({"Alice": "u1"}, songs)
+        joined, join_err = gm.join_player(gm.room_code, "Alice", existing_token="fixed-join-tok")
+        self.assertIsNone(join_err)
+        self.assertNotEqual(joined["token"], "fixed-join-tok")
+        self.assertFalse(gm.is_valid_player_token("fixed-join-tok"))
+        self.assertTrue(gm.is_valid_player_token(joined["token"]))
+
 
 class TestPlayerStore(unittest.TestCase):
     def test_save_load_and_corrupt_file(self) -> None:

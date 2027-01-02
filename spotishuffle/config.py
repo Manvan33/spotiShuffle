@@ -42,3 +42,5 @@ class Config:
     }
     secret_key: str = os.getenv("FLASK_SECRET_KEY") or os.urandom(24).hex()
     auto_reveal_seconds: int = int(os.getenv("SPOTISHUFFLE_AUTO_REVEAL_SECONDS", "30"))
+    public_url: str | None = (os.getenv("SPOTISHUFFLE_PUBLIC_URL") or "").strip().rstrip("/") or None
+    max_rooms: int = int(os.getenv("SPOTISHUFFLE_MAX_ROOMS", "250"))

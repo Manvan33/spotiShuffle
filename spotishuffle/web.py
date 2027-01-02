@@ -12,10 +12,12 @@ import re
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 import segno
@@ -38,6 +40,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from spotishuffle.config import BASE_DIR, Config
 from spotishuffle.game import (
     DEFAULT_SONGS_PER_PLAYER,
+    MAX_LOBBY_PLAYERS,
     SONG_MODES,
     GameManager,
     PlayerStore,
@@ -74,7 +77,7 @@ def _validate_player_name(name: str) -> str | None:
 
 
 def _parse_songs_per_player(raw: Any) -> int | None:
-    """Parse songs-per-player setting: positive int, or None for unlimited (0 / 'all')."""
+    """Parse songs-per-player setting: positive int (capped at 200), or None for unlimited (0 / 'all')."""
     if raw is None or raw == "":
         return DEFAULT_SONGS_PER_PLAYER
     if isinstance(raw, bool):
@@ -83,7 +86,48 @@ def _parse_songs_per_player(raw: Any) -> int | None:
         val = int(raw)
     except (TypeError, ValueError):
         return DEFAULT_SONGS_PER_PLAYER
-    return None if val <= 0 else val
+    return None if val <= 0 else min(val, 200)
+
+
+def _is_safe_local_redirect(target: str) -> bool:
+    """Return True only for relative local paths without scheme, host, backslashes, or controls."""
+    if not target or not target.startswith("/") or target.startswith("//"):
+        return False
+    if "\\" in target or any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+        return False
+    parsed = urlparse(target)
+    return parsed.scheme == "" and parsed.netloc == ""
+
+
+class RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter with bounded memory."""
+
+    def __init__(self, max_keys: int = 5000) -> None:
+        self._lock = threading.Lock()
+        self._max_keys = max_keys
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, key: str, limit: int, window_seconds: float) -> bool:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            if len(self._buckets) > self._max_keys:
+                stale_keys = [
+                    k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff
+                ]
+                for k in stale_keys:
+                    self._buckets.pop(k, None)
+                if len(self._buckets) > self._max_keys:
+                    for k in list(self._buckets.keys())[: len(self._buckets) - self._max_keys]:
+                        self._buckets.pop(k, None)
+
+            dq = self._buckets.setdefault(key, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            dq.append(now)
+            return True
 
 
 def _format_spotify_load_error(player: str, source_value: str, exc: SpotifyException) -> str:
@@ -140,10 +184,17 @@ def _fetch_lyrics(title: str, artist: str, duration_ms: int = 0) -> str | None:
 class RoomRegistry:
     """Thread-safe multi-room registry enabling 200+ concurrent games with idle TTL eviction."""
 
-    def __init__(self, default_game: GameManager, *, scoring_window_seconds: float = 30.0) -> None:
+    def __init__(
+        self,
+        default_game: GameManager,
+        *,
+        scoring_window_seconds: float = 30.0,
+        max_rooms: int = 250,
+    ) -> None:
         self._lock = threading.RLock()
         self._default_game = default_game
         self._scoring_window_seconds = scoring_window_seconds
+        self._max_rooms = max(1, int(max_rooms))
         self._rooms: dict[str, GameManager] = {}
         self.register(default_game)
 
@@ -183,11 +234,17 @@ class RoomRegistry:
 
     def create_room(self) -> GameManager:
         with self._lock:
+            if len(self._rooms) >= self._max_rooms:
+                self.evict_idle()
+            if len(self._rooms) >= self._max_rooms:
+                raise RuntimeError("Server is at room capacity. Please try again shortly.")
             new_gm = GameManager(scoring_window_seconds=self._scoring_window_seconds)
-            for _ in range(20):
+            for _ in range(30):
                 if new_gm.room_code.upper() not in self._rooms:
                     break
-                new_gm.ensure_lobby()
+                new_gm.regenerate_room_code()
+            else:
+                raise RuntimeError("Could not allocate a unique room code. Please try again.")
             self.register(new_gm)
             return new_gm
 
@@ -201,14 +258,19 @@ class RoomRegistry:
                     unique.append(g)
             return unique
 
-    def evict_idle(self, max_idle_seconds: float = 7200.0) -> int:
+    def evict_idle(
+        self,
+        max_idle_seconds: float = 7200.0,
+        max_idle_lobby_seconds: float = 1200.0,
+    ) -> int:
         now = time.monotonic()
         removed = 0
         with self._lock:
             for code, g in list(self._rooms.items()):
                 if g is self._default_game:
                     continue
-                if (now - g.last_activity_at) > max_idle_seconds:
+                ttl = max_idle_seconds if g.game_started else max_idle_lobby_seconds
+                if (now - g.last_activity_at) > ttl:
                     del self._rooms[code]
                     removed += 1
         return removed
@@ -462,6 +524,7 @@ def create_app(
     player_store: PlayerStore | None = None,
     *,
     start_playback_supervisor: bool | None = None,
+    enable_rate_limiting: bool = True,
 ) -> Flask:
     """Create and configure the SpotiShuffle Flask application."""
     cfg = config or Config()
@@ -482,9 +545,12 @@ def create_app(
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["SESSION_COOKIE_SECURE"] = cfg.secure_cookies
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+    app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 31536000
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)  # type: ignore[method-assign]
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=0, x_prefix=0)  # type: ignore[method-assign]
 
+    rate_limiter = RateLimiter()
     static_version = _compute_static_version(BASE_DIR / "static")
 
     @app.url_defaults
@@ -492,36 +558,226 @@ def create_app(
         if endpoint == "static" and "v" not in values:
             values["v"] = static_version
 
-    room_registry = RoomRegistry(gm, scoring_window_seconds=cfg.auto_reveal_seconds)
+    def _get_public_base_url() -> str:
+        if cfg.public_url:
+            return cfg.public_url
+        return request.host_url.rstrip("/")
+
+    def _client_ip() -> str:
+        return request.remote_addr or "unknown"
+
+    def _rate_limit_check(bucket: str, limit: int, window_s: float = 60.0):
+        if not enable_rate_limiting:
+            return None
+        if not rate_limiter.allow(f"{bucket}:{_client_ip()}", limit, window_s):
+            return jsonify({"error": "Too many requests. Please slow down."}), 429
+        return None
+
+    def _allowed_origins() -> set[tuple[str, str]]:
+        allowed = {(request.scheme.lower(), request.host.lower())}
+        if cfg.public_url:
+            parsed_pub = urlparse(cfg.public_url)
+            if parsed_pub.scheme and parsed_pub.netloc:
+                allowed.add((parsed_pub.scheme.lower(), parsed_pub.netloc.lower()))
+        return allowed
+
+    @app.errorhandler(413)
+    def _handle_payload_too_large(_exc):
+        return jsonify({"error": "Request payload too large."}), 413
+
+    @app.before_request
+    def _csrf_origin_check():
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return None
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            return jsonify({"error": "Cross-site requests are not allowed."}), 403
+        origin = request.headers.get("Origin")
+        if origin is not None:
+            if origin == "null":
+                return jsonify({"error": "Cross-site requests are not allowed."}), 403
+            parsed = urlparse(origin)
+            if not parsed.scheme or not parsed.netloc or (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+            ) not in _allowed_origins():
+                return jsonify({"error": "Cross-site requests are not allowed."}), 403
+            return None
+        referer = request.headers.get("Referer")
+        if referer:
+            parsed = urlparse(referer)
+            if not parsed.scheme or not parsed.netloc or (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+            ) not in _allowed_origins():
+                return jsonify({"error": "Cross-site requests are not allowed."}), 403
+        return None
+
+    @app.after_request
+    def _add_security_headers(response: Response) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'self'; form-action 'self'",
+        )
+        if cfg.secure_cookies:
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        if request.path.startswith(("/api/", "/auth/")) and "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    room_registry = RoomRegistry(
+        gm,
+        scoring_window_seconds=cfg.auto_reveal_seconds,
+        max_rooms=cfg.max_rooms,
+    )
     app.room_registry = room_registry  # type: ignore[attr-defined]
 
-    def _resolve_host_game() -> GameManager:
-        explicit = (
-            request.args.get("room")
-            or request.headers.get("X-Room-Code")
-            or session.get("host_room_code")
-        )
-        if explicit:
-            found = room_registry.get_by_code(explicit)
-            if found is not None:
-                return found
-        room_registry.register(gm)
-        return gm
+    room_owner_lock = threading.Lock()
+    room_owner_sessions: dict[int, str] = {}
+    claimed_default_session: dict[str, str | None] = {"id": None}
 
     setup_lock = threading.Lock()
     oauth_lock = threading.Lock()
-    claimed_default_session: dict[str, str | None] = {"id": None}
+    sse_lock = threading.Lock()
+    sse_by_token: dict[tuple[str, str], int] = {}
+    sse_by_room: dict[str, int] = {}
+    sse_by_ip: dict[str, int] = {}
+    MAX_SSE_PER_TOKEN = 3
+    MAX_SSE_PER_ROOM = 60
+    MAX_SSE_PER_IP = 15
+
     pending_host_oauth: dict[str, dict[str, Any]] = {}
     host_oauth_tokens: dict[str, dict[str, Any]] = {}
     room_host_oauth: dict[int, str] = {}
     player_oauth_tokens: dict[str, dict[str, Any]] = {}
+    lyrics_lock = threading.Lock()
     lyrics_cache: OrderedDict[str, str | None] = OrderedDict()
     MAX_LYRICS_CACHE = 500
+    MAX_PENDING_HOST_OAUTH = 500
+    MAX_OAUTH_TOKENS = 2000
     TOKEN_TTL_SECONDS = 6 * 3600
     HOST_TOKEN_TTL_SECONDS = 24 * 3600
 
     def _is_web_host_oauth() -> bool:
         return callable(getattr(sp, "uses_web_oauth", None)) and (sp.uses_web_oauth() is True)
+
+    def _ensure_host_session_id() -> str:
+        host_session_id = session.get("host_session_id")
+        if not isinstance(host_session_id, str) or not host_session_id:
+            host_session_id = secrets.token_urlsafe(24)
+            session["host_session_id"] = host_session_id
+        session.permanent = True
+        return host_session_id
+
+    def _assign_room_owner(target_gm: GameManager, host_session_id: str) -> None:
+        with room_owner_lock:
+            room_owner_sessions[id(target_gm)] = host_session_id
+
+    def _resolve_host_game(*, allow_claim_unowned: bool = False) -> GameManager | None:
+        sess_code = session.get("host_room_code")
+        sess_host_id = session.get("host_session_id")
+        if isinstance(sess_code, str) and sess_code and isinstance(sess_host_id, str) and sess_host_id:
+            found = room_registry.get_by_code(sess_code)
+            if found is None:
+                return None
+            with room_owner_lock:
+                owner = room_owner_sessions.get(id(found))
+            if owner is not None and hmac.compare_digest(owner, sess_host_id):
+                return found
+            return None
+
+        if _is_web_host_oauth():
+            return None
+
+        with room_owner_lock:
+            if id(gm) in room_owner_sessions:
+                return None
+            if allow_claim_unowned:
+                new_owner = _ensure_host_session_id()
+                room_owner_sessions[id(gm)] = new_owner
+                if claimed_default_session["id"] is None:
+                    claimed_default_session["id"] = new_owner
+                room_registry.register(gm)
+                session["host_room_code"] = gm.room_code
+                return gm
+        room_registry.register(gm)
+        return gm
+
+    def _remember_player_token(room_code: str, token: str) -> None:
+        clean_code = room_code.strip().upper()
+        if not clean_code or not token:
+            return
+        existing = session.get("player_tokens")
+        tokens: dict[str, str] = dict(existing) if isinstance(existing, dict) else {}
+        tokens.pop(clean_code, None)
+        tokens[clean_code] = token
+        while len(tokens) > 5:
+            tokens.pop(next(iter(tokens)))
+        session["player_tokens"] = tokens
+        session.permanent = True
+
+    def _extract_player_token(
+        room_code: str, json_data: dict[str, Any] | None = None
+    ) -> str:
+        header_tok = request.headers.get("X-Player-Token")
+        if header_tok:
+            return header_tok
+        if isinstance(json_data, dict):
+            body_tok = json_data.get("token")
+            if isinstance(body_tok, str) and body_tok:
+                return body_tok
+        stored = session.get("player_tokens")
+        if isinstance(stored, dict):
+            sess_tok = stored.get(room_code.strip().upper())
+            if isinstance(sess_tok, str) and sess_tok:
+                return sess_tok
+        return request.args.get("token", "")
+
+    def _prune_oauth_dicts_locked(now_ts: float) -> None:
+        for st, rec in list(pending_host_oauth.items()):
+            if (now_ts - float(rec.get("created_at") or 0)) > 900.0:
+                pending_host_oauth.pop(st, None)
+        if len(pending_host_oauth) > MAX_PENDING_HOST_OAUTH:
+            ordered = sorted(
+                pending_host_oauth.items(),
+                key=lambda kv: float(kv[1].get("created_at") or 0),
+            )
+            for st, _ in ordered[: len(pending_host_oauth) - MAX_PENDING_HOST_OAUTH]:
+                pending_host_oauth.pop(st, None)
+
+        referenced_ids = set(room_host_oauth.values())
+        for hid, rec in list(host_oauth_tokens.items()):
+            if hid not in referenced_ids and (
+                now_ts - float(rec.get("updated_at") or 0)
+            ) > HOST_TOKEN_TTL_SECONDS:
+                host_oauth_tokens.pop(hid, None)
+        if len(host_oauth_tokens) > MAX_OAUTH_TOKENS:
+            candidates = sorted(
+                ((hid, rec) for hid, rec in host_oauth_tokens.items() if hid not in referenced_ids),
+                key=lambda kv: float(kv[1].get("updated_at") or 0),
+            )
+            for hid, _ in candidates[: len(host_oauth_tokens) - MAX_OAUTH_TOKENS]:
+                host_oauth_tokens.pop(hid, None)
+
+        for old_id, rec in list(player_oauth_tokens.items()):
+            if (now_ts - float(rec.get("updated_at") or 0)) > TOKEN_TTL_SECONDS:
+                player_oauth_tokens.pop(old_id, None)
+        if len(player_oauth_tokens) > MAX_OAUTH_TOKENS:
+            ordered_p = sorted(
+                player_oauth_tokens.items(),
+                key=lambda kv: float(kv[1].get("updated_at") or 0),
+            )
+            for old_id, _ in ordered_p[: len(player_oauth_tokens) - MAX_OAUTH_TOKENS]:
+                player_oauth_tokens.pop(old_id, None)
 
     def _clear_host_cache() -> None:
         clear_fn = getattr(sp, "clear_cached_token", None)
@@ -533,12 +789,12 @@ def create_app(
     def _get_player_redirect_uri() -> str:
         if cfg.player_redirect_uri:
             return cfg.player_redirect_uri
-        return f"{request.host_url.rstrip('/')}/auth/spotify/callback"
+        return f"{_get_public_base_url()}/auth/spotify/callback"
 
     def _get_host_redirect_uri() -> str:
         if cfg.spotify_redirect_uri and _is_web_host_oauth():
             return cfg.spotify_redirect_uri
-        return f"{request.host_url.rstrip('/')}/auth/spotify/callback"
+        return f"{_get_public_base_url()}/auth/spotify/callback"
 
     def _get_fresh_host_token(host_oauth_id: str | None) -> dict[str, Any] | None:
         if not host_oauth_id:
@@ -614,19 +870,15 @@ def create_app(
     def _cleanup_stale_host_tokens() -> None:
         active_room_ids = {id(g) for g in room_registry.all_games()}
         now_ts = time.time()
+        with room_owner_lock:
+            for rid in list(room_owner_sessions.keys()):
+                if rid not in active_room_ids:
+                    room_owner_sessions.pop(rid, None)
         with oauth_lock:
             for rid in list(room_host_oauth.keys()):
                 if rid not in active_room_ids:
                     room_host_oauth.pop(rid, None)
-            referenced_ids = set(room_host_oauth.values())
-            for hid, rec in list(host_oauth_tokens.items()):
-                if hid not in referenced_ids and (
-                    now_ts - float(rec.get("updated_at") or 0)
-                ) > HOST_TOKEN_TTL_SECONDS:
-                    host_oauth_tokens.pop(hid, None)
-            for st, rec in list(pending_host_oauth.items()):
-                if (now_ts - float(rec.get("created_at") or 0)) > 900.0:
-                    pending_host_oauth.pop(st, None)
+            _prune_oauth_dicts_locked(now_ts)
 
     def _get_fresh_player_token(oauth_id: str | None) -> tuple[dict[str, Any] | None, str | None]:
         if not oauth_id:
@@ -689,6 +941,7 @@ def create_app(
         preserve_lobby: bool = True,
         host_oauth_id: str | None = None,
         host_redirect_uri: str | None = None,
+        owner_session_id: str | None = None,
     ) -> None:
         total = len(player_sources)
         all_songs: list[Song] = []
@@ -705,16 +958,20 @@ def create_app(
                 host_state = f"host_{secrets.token_urlsafe(16)}"
                 ev = threading.Event()
                 redirect_uri = host_redirect_uri or cfg.spotify_redirect_uri
+                now_ts = time.time()
                 pending_entry: dict[str, Any] = {
                     "event": ev,
                     "error": None,
                     "redirect_to": None,
                     "redirect_uri": redirect_uri,
                     "room_id": id(target_gm),
+                    "owner_session_id": owner_session_id,
+                    "require_state_cookie": False,
                     "host_oauth_id": None,
-                    "created_at": time.time(),
+                    "created_at": now_ts,
                 }
                 with oauth_lock:
+                    _prune_oauth_dicts_locked(now_ts)
                     pending_host_oauth[host_state] = pending_entry
                 oauth = sp.create_host_oauth(redirect_uri=redirect_uri, state=host_state)
                 auth_url = oauth.get_authorize_url()
@@ -808,12 +1065,21 @@ def create_app(
                 if source_type == "playlist_url" and effective_token is None:
                     playlist_songs = sp.fetch_playlist_songs(player, source_value, on_progress=_on_page)
                 elif source_type == "playlist_url":
-                    playlist_songs = sp.fetch_playlist_songs(
-                        player,
-                        source_value,
-                        on_progress=_on_page,
-                        token_info=effective_token,
-                    )
+                    if is_web_oauth and token_info is None and host_token_info is not None:
+                        playlist_songs = sp.fetch_playlist_songs(
+                            player,
+                            source_value,
+                            on_progress=_on_page,
+                            token_info=effective_token,
+                            require_public=True,
+                        )
+                    else:
+                        playlist_songs = sp.fetch_playlist_songs(
+                            player,
+                            source_value,
+                            on_progress=_on_page,
+                            token_info=effective_token,
+                        )
                 else:
                     playlist_songs = sp.fetch_user_source_songs(
                         player,
@@ -826,6 +1092,10 @@ def create_app(
                     failed_players.append(f"{player} (no playable tracks)")
                 else:
                     all_songs.extend(playlist_songs)
+            except PermissionError:
+                failed_players.append(
+                    f"{player} (playlist is private — make it public or connect Spotify)"
+                )
             except SpotifyOauthError as exc:
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
                 if not token_info and not is_web_oauth and "invalid_grant" in str(exc):
@@ -920,26 +1190,49 @@ def create_app(
 
     @app.route("/host")
     def host_setup():
-        saved_players = store.load()
+        is_web_oauth = _is_web_host_oauth()
+        saved_players = {} if is_web_oauth else store.load()
         force_new = request.args.get("new", "").lower() in {"1", "true", "yes"}
-        host_session_id = session.get("host_session_id")
-        if not host_session_id:
-            host_session_id = secrets.token_urlsafe(16)
-            session["host_session_id"] = host_session_id
+        host_session_id = _ensure_host_session_id()
         session_code = session.get("host_room_code")
-        if force_new:
-            target_gm = room_registry.create_room()
-        elif session_code and room_registry.get_by_code(session_code) is not None:
-            target_gm = room_registry.get_by_code(session_code)  # type: ignore[assignment]
-        elif claimed_default_session["id"] in {None, host_session_id} and not gm.game_started:
-            claimed_default_session["id"] = host_session_id
-            target_gm = gm
+
+        existing_owned: GameManager | None = None
+        if not force_new and isinstance(session_code, str) and session_code:
+            candidate = room_registry.get_by_code(session_code)
+            if candidate is not None:
+                with room_owner_lock:
+                    owner = room_owner_sessions.get(id(candidate))
+                if owner is not None and hmac.compare_digest(owner, host_session_id):
+                    existing_owned = candidate
+
+        if existing_owned is not None:
+            target_gm = existing_owned
         else:
-            target_gm = room_registry.create_room()
+            limited = _rate_limit_check("host", 20, 60.0)
+            if limited is not None:
+                return limited
+            target_gm = None
+            if not force_new:
+                with room_owner_lock:
+                    if (
+                        claimed_default_session["id"] in {None, host_session_id}
+                        and id(gm) not in room_owner_sessions
+                        and not gm.game_started
+                    ):
+                        claimed_default_session["id"] = host_session_id
+                        room_owner_sessions[id(gm)] = host_session_id
+                        target_gm = gm
+            if target_gm is None:
+                try:
+                    target_gm = room_registry.create_room()
+                except RuntimeError as exc:
+                    return jsonify({"error": str(exc)}), 503
+                _assign_room_owner(target_gm, host_session_id)
+
         room_code = target_gm.ensure_lobby()
         room_registry.register(target_gm)
         session["host_room_code"] = room_code
-        join_url = f"{request.host_url.rstrip('/')}/join/{room_code}"
+        join_url = f"{_get_public_base_url()}/join/{room_code}"
         return render_template(
             "index.html",
             players=saved_players,
@@ -972,12 +1265,23 @@ def create_app(
             flash("Please add at least one player with a valid Spotify playlist link.", "error")
             return redirect(url_for("host_setup"))
 
-        host_token, host_oauth_id = _get_session_host_token()
-        if _is_web_host_oauth() and host_token is None:
+        if len(players) > MAX_LOBBY_PLAYERS:
+            flash(f"Too many players (max {MAX_LOBBY_PLAYERS}).", "error")
+            return redirect(url_for("host_setup"))
+
+        target_gm = _resolve_host_game(allow_claim_unowned=True)
+        if target_gm is None:
+            flash("Please open the host lobby before starting a game.", "error")
+            return redirect(url_for("host_setup"))
+
+        is_web_oauth = _is_web_host_oauth()
+        host_token, _ = _get_session_host_token()
+        if is_web_oauth and host_token is None:
             flash("Please connect your Spotify account before starting a game.", "error")
             return redirect(url_for("host_setup"))
 
-        store.save(players)
+        if not is_web_oauth:
+            store.save(players)
 
         all_songs: list[Song] = []
         failed_players: list[str] = []
@@ -986,7 +1290,9 @@ def create_app(
         for player, link in players.items():
             try:
                 playlist_songs = (
-                    sp.fetch_playlist_songs(player, link, token_info=host_token)
+                    sp.fetch_playlist_songs(
+                        player, link, token_info=host_token, require_public=is_web_oauth
+                    )
                     if host_token is not None
                     else sp.fetch_playlist_songs(player, link)
                 )
@@ -994,10 +1300,14 @@ def create_app(
                     failed_players.append(f"{player} (no playable tracks)")
                 else:
                     all_songs.extend(playlist_songs)
+            except PermissionError:
+                failed_players.append(
+                    f"{player} (playlist is private — make it public or connect Spotify)"
+                )
             except SpotifyOauthError as exc:
                 logger.warning("Spotify OAuth error while loading %s: %s", player, exc)
                 auth_error = True
-                if not _is_web_host_oauth() and "invalid_grant" in str(exc):
+                if not is_web_oauth and "invalid_grant" in str(exc):
                     _clear_host_cache()
                 break
             except SpotifyException as exc:
@@ -1024,7 +1334,6 @@ def create_app(
             flash("No playable songs were loaded. Check your playlist links and Spotify auth.", "error")
             return redirect(url_for("host_setup"))
 
-        target_gm = _resolve_host_game()
         target_gm.start_new_game(
             players,
             all_songs,
@@ -1058,7 +1367,9 @@ def create_app(
                     return jsonify({"error": name_error}), 400
                 manual_players[clean_name] = clean_link
 
-        target_gm = _resolve_host_game()
+        target_gm = _resolve_host_game(allow_claim_unowned=True)
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         lobby_entries = target_gm.get_lobby_player_entries()
         combined_sources: list[dict[str, Any]] = []
         seen_names: set[str] = set()
@@ -1068,6 +1379,8 @@ def create_app(
             seen_names.add(name)
 
         for name, link in manual_players.items():
+            if len(link) > 512:
+                return jsonify({"error": "Playlist link is too long."}), 400
             if name not in seen_names:
                 combined_sources.append(
                     {
@@ -1078,6 +1391,9 @@ def create_app(
                     }
                 )
                 seen_names.add(name)
+
+        if len(combined_sources) > MAX_LOBBY_PLAYERS:
+            return jsonify({"error": f"Too many players (max {MAX_LOBBY_PLAYERS})."}), 400
 
         guess_owner = bool(data.get("guess_owner", True))
         guess_song = bool(data.get("guess_song", False))
@@ -1112,12 +1428,13 @@ def create_app(
                 }
             )
 
-        if manual_players:
+        if manual_players and not _is_web_host_oauth():
             store.save(manual_players)
         _, current_host_oauth_id = _get_session_host_token()
         if current_host_oauth_id:
             _bind_room_host_token(target_gm, current_host_oauth_id)
         host_redirect_uri = _get_host_redirect_uri()
+        owner_session_id = session.get("host_session_id")
         thread = threading.Thread(
             target=_run_setup_job,
             args=(target_gm, combined_sources),
@@ -1129,6 +1446,7 @@ def create_app(
                 "preserve_lobby": True,
                 "host_oauth_id": current_host_oauth_id,
                 "host_redirect_uri": host_redirect_uri,
+                "owner_session_id": owner_session_id,
             },
             daemon=True,
         )
@@ -1137,35 +1455,55 @@ def create_app(
 
     @app.route("/auth/spotify/login")
     def auth_spotify_login():
+        limited = _rate_limit_check("oauth_login", 20, 60.0)
+        if limited is not None:
+            return limited
         room = request.args.get("room", "").strip().upper()
-        next_url = request.args.get("next", "").strip()
-        if not next_url or not next_url.startswith("/") or next_url.startswith("//"):
-            next_url = f"/join/{room}" if room else "/"
+        raw_next = request.args.get("next", "").strip()
+        if _is_safe_local_redirect(raw_next):
+            next_url = raw_next
+        elif re.fullmatch(r"[A-Z0-9]{1,8}", room):
+            next_url = f"/join/{room}"
+        else:
+            next_url = "/"
 
         state = secrets.token_urlsafe(16)
         redirect_uri = _get_player_redirect_uri()
         session["oauth_state"] = state
         session["oauth_next"] = next_url
         session["oauth_redirect_uri"] = redirect_uri
+        session.permanent = True
 
         oauth = sp.create_player_oauth(redirect_uri=redirect_uri, state=state)
         return redirect(oauth.get_authorize_url())
 
     @app.route("/auth/host/login")
     def auth_host_login():
+        limited = _rate_limit_check("oauth_login", 20, 60.0)
+        if limited is not None:
+            return limited
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            flash("Please open the host lobby before connecting Spotify.", "error")
+            return redirect(url_for("host_setup"))
+        host_session_id = _ensure_host_session_id()
         host_state = f"host_{secrets.token_urlsafe(16)}"
         redirect_uri = _get_host_redirect_uri()
-        target_gm = _resolve_host_game()
+        now_ts = time.time()
         with oauth_lock:
+            _prune_oauth_dicts_locked(now_ts)
             pending_host_oauth[host_state] = {
                 "event": None,
                 "error": None,
                 "redirect_to": "/host",
                 "redirect_uri": redirect_uri,
                 "room_id": id(target_gm),
+                "owner_session_id": host_session_id,
+                "require_state_cookie": True,
                 "host_oauth_id": None,
-                "created_at": time.time(),
+                "created_at": now_ts,
             }
+        session["host_oauth_state"] = host_state
         if _is_web_host_oauth():
             oauth = sp.create_host_oauth(redirect_uri=redirect_uri, state=host_state)
             auth_url = oauth.get_authorize_url()
@@ -1190,6 +1528,38 @@ def create_app(
         if host_entry is not None:
             host_ev: threading.Event | None = host_entry.get("event")
             host_redirect_to: str | None = host_entry.get("redirect_to")
+
+            expected_owner = host_entry.get("owner_session_id")
+            actual_owner = session.get("host_session_id")
+            if expected_owner and (
+                not isinstance(actual_owner, str)
+                or not hmac.compare_digest(actual_owner, expected_owner)
+            ):
+                with oauth_lock:
+                    host_entry["error"] = "Invalid OAuth session state."
+                if host_ev is not None:
+                    host_ev.set()
+                return (
+                    "<!doctype html><html><body><p>Invalid OAuth session state.</p>"
+                    '<p><a href="/host">Back to SongsRoulette</a></p></body></html>',
+                    400,
+                )
+
+            if host_entry.get("require_state_cookie"):
+                expected_state_cookie = session.pop("host_oauth_state", None)
+                if not isinstance(expected_state_cookie, str) or not hmac.compare_digest(
+                    state, expected_state_cookie
+                ):
+                    with oauth_lock:
+                        host_entry["error"] = "Invalid OAuth state."
+                    if host_ev is not None:
+                        host_ev.set()
+                    return (
+                        "<!doctype html><html><body><p>Invalid OAuth state.</p>"
+                        '<p><a href="/host">Back to SongsRoulette</a></p></body></html>',
+                        400,
+                    )
+
             if request.args.get("error") or not code:
                 with oauth_lock:
                     host_entry["error"] = "Spotify authorization was denied."
@@ -1213,6 +1583,7 @@ def create_app(
                     host_oauth_id = session.get("host_spotify_oauth_id") or secrets.token_urlsafe(24)
                     now_ts = time.time()
                     with oauth_lock:
+                        _prune_oauth_dicts_locked(now_ts)
                         host_oauth_tokens[host_oauth_id] = {
                             "token_info": token_info,
                             "redirect_uri": host_entry.get("redirect_uri") or cfg.spotify_redirect_uri,
@@ -1223,6 +1594,7 @@ def create_app(
                         host_entry["host_oauth_id"] = host_oauth_id
                         host_entry["error"] = None
                     session["host_spotify_oauth_id"] = host_oauth_id
+                    session.permanent = True
                 else:
                     sp.complete_host_auth(code)
                     with oauth_lock:
@@ -1256,14 +1628,17 @@ def create_app(
                 200,
             )
 
-        next_url = session.pop("oauth_next", "/")
+        raw_next = session.pop("oauth_next", "/")
+        next_url = raw_next if isinstance(raw_next, str) and _is_safe_local_redirect(raw_next) else "/"
         expected_state = session.pop("oauth_state", None)
         redirect_uri = session.pop("oauth_redirect_uri", _get_player_redirect_uri())
 
         if request.args.get("error"):
             return redirect(f"{next_url}?auth_error=denied")
 
-        if not code or (expected_state and not hmac.compare_digest(state, expected_state)):
+        if not code or not isinstance(expected_state, str) or not expected_state or not hmac.compare_digest(
+            state, expected_state
+        ):
             return redirect(f"{next_url}?auth_error=invalid_state")
 
         try:
@@ -1278,10 +1653,7 @@ def create_app(
         oauth_id = session.get("spotify_oauth_id") or secrets.token_urlsafe(24)
         now_ts = time.time()
         with oauth_lock:
-            # Prune expired player OAuth tokens to prevent unbounded memory growth
-            for old_id, rec in list(player_oauth_tokens.items()):
-                if (now_ts - float(rec.get("updated_at") or 0)) > TOKEN_TTL_SECONDS:
-                    del player_oauth_tokens[old_id]
+            _prune_oauth_dicts_locked(now_ts)
             player_oauth_tokens[oauth_id] = {
                 "token_info": token_info,
                 "redirect_uri": redirect_uri,
@@ -1289,6 +1661,7 @@ def create_app(
                 "updated_at": now_ts,
             }
         session["spotify_oauth_id"] = oauth_id
+        session.permanent = True
         return redirect(next_url)
 
     @app.route("/api/host/spotify")
@@ -1382,9 +1755,11 @@ def create_app(
     @app.route("/api/lobby/state")
     def api_lobby_state():
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         room_code = target_gm.room_code or target_gm.ensure_lobby()
         room_registry.register(target_gm)
-        join_url = f"{request.host_url.rstrip('/')}/join/{room_code}"
+        join_url = f"{_get_public_base_url()}/join/{room_code}"
         return jsonify(
             {
                 "room_code": room_code,
@@ -1397,16 +1772,21 @@ def create_app(
     @app.route("/api/lobby/player/<path:player_name>", methods=["DELETE"])
     def api_lobby_remove_player(player_name: str):
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         removed = target_gm.remove_lobby_player(player_name)
         return jsonify({"removed": removed, "lobby_players": target_gm.get_lobby_players_public()})
 
     @app.route("/api/room/<room_code>/register", methods=["POST"])
     def api_room_register(room_code: str):
+        limited = _rate_limit_check("room_write", 30, 60.0)
+        if limited is not None:
+            return limited
         data = request.get_json(silent=True) or {}
         name = str(data.get("name", "")).strip()
         source_type = str(data.get("source_type", "playlist_url")).strip()
         source_value = str(data.get("source_value", "")).strip()
-        source_label = str(data.get("source_label", "")).strip()
+        source_label = re.sub(r"[<>]", "", str(data.get("source_label", ""))).strip()[:120]
         existing_token = data.get("token")
         if existing_token is not None and not isinstance(existing_token, str):
             existing_token = None
@@ -1414,6 +1794,8 @@ def create_app(
         name_error = _validate_player_name(name)
         if name_error:
             return jsonify({"error": name_error}), 400
+        if len(source_value) > 512:
+            return jsonify({"error": "Music source link or ID is too long."}), 400
         if source_type not in PLAYER_SOURCE_TYPES:
             return jsonify({"error": "Invalid music source type."}), 400
 
@@ -1465,20 +1847,25 @@ def create_app(
             existing_token=existing_token,
         )
         if err:
-            status_code = 409 if "already" in err else 400
+            status_code = 409 if "already" in err or "full" in err else 400
             return jsonify({"error": err}), status_code
+        if payload and payload.get("token"):
+            _remember_player_token(room_code, str(payload["token"]))
         return jsonify(payload)
 
     @app.route("/api/setup/progress")
     def api_setup_progress():
-        return jsonify(_get_setup_state(_resolve_host_game()))
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
+        return jsonify(_get_setup_state(target_gm))
 
     @app.route("/game")
     def game():
         target_gm = _resolve_host_game()
-        if not target_gm.has_songs:
+        if target_gm is None or not target_gm.has_songs:
             return redirect(url_for("host_setup"))
-        join_url = f"{request.host_url.rstrip('/')}/join/{target_gm.room_code}"
+        join_url = f"{_get_public_base_url()}/join/{target_gm.room_code}"
         return render_template(
             "game.html",
             players=target_gm.player_names,
@@ -1497,10 +1884,15 @@ def create_app(
 
     @app.route("/api/qr.svg")
     def api_qr_svg():
+        limited = _rate_limit_check("qr", 30, 60.0)
+        if limited is not None:
+            return limited
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         if not target_gm.room_code:
             return jsonify({"error": "No active room"}), 404
-        join_url = f"{request.host_url.rstrip('/')}/join/{target_gm.room_code}"
+        join_url = f"{_get_public_base_url()}/join/{target_gm.room_code}"
         qr = segno.make(join_url)
         buf = io.BytesIO()
         qr.save(buf, kind="svg", scale=6, border=2, dark="#121212", light="#ffffff")
@@ -1508,17 +1900,25 @@ def create_app(
 
     @app.route("/api/reveal", methods=["POST"])
     def api_reveal():
-        return jsonify(_resolve_host_game().reveal_round())
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
+        return jsonify(target_gm.reveal_round())
 
     @app.route("/api/auto-reveal", methods=["POST"])
     def api_auto_reveal():
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         data = request.get_json(silent=True) or {}
         enabled = bool(data.get("enabled", False))
-        return jsonify(_resolve_host_game().set_auto_reveal(enabled))
+        return jsonify(target_gm.set_auto_reveal(enabled))
 
     @app.route("/api/replay", methods=["POST"])
     def api_replay():
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         payload, err = target_gm.replay_with_new_songs()
         if err or payload is None:
             return jsonify({"error": err or "Could not replay game."}), 400
@@ -1586,31 +1986,65 @@ def create_app(
             logger.warning("Unexpected track like error: %s", exc)
             return jsonify({"error": "Could not update Spotify Liked Songs."}), 500
 
-    @app.route("/api/lyrics")
-    def api_lyrics():
-        target_gm = _resolve_host_game()
+    def _get_lyrics_response(target_gm: GameManager):
         song = target_gm.get_current_song()
         if song is None:
             return jsonify({"error": "No active song."}), 404
         if not target_gm.get_host_round_state().get("revealed"):
             return jsonify({"error": "Lyrics are only available after reveal."}), 403
 
-        if song.uri in lyrics_cache:
-            lyrics_cache.move_to_end(song.uri)
-            lyrics = lyrics_cache[song.uri]
-        else:
+        with lyrics_lock:
+            if song.uri in lyrics_cache:
+                lyrics_cache.move_to_end(song.uri)
+                lyrics = lyrics_cache[song.uri]
+                cache_hit = True
+            else:
+                lyrics = None
+                cache_hit = False
+
+        if not cache_hit:
             lyrics = _fetch_lyrics(song.title, song.artist, song.duration_ms)
-            lyrics_cache[song.uri] = lyrics
-            while len(lyrics_cache) > MAX_LYRICS_CACHE:
-                lyrics_cache.popitem(last=False)
+            with lyrics_lock:
+                lyrics_cache[song.uri] = lyrics
+                lyrics_cache.move_to_end(song.uri)
+                while len(lyrics_cache) > MAX_LYRICS_CACHE:
+                    lyrics_cache.popitem(last=False)
 
         if not lyrics:
             return jsonify({"error": "No lyrics found for this track."}), 404
 
         return jsonify({"title": song.title, "artist": song.artist, "lyrics": lyrics})
 
+    @app.route("/api/lyrics")
+    def api_lyrics():
+        limited = _rate_limit_check("lyrics", 30, 60.0)
+        if limited is not None:
+            return limited
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
+        return _get_lyrics_response(target_gm)
+
+    @app.route("/api/room/<room_code>/lyrics")
+    def api_room_lyrics(room_code: str):
+        limited = _rate_limit_check("lyrics", 30, 60.0)
+        if limited is not None:
+            return limited
+        target_gm = room_registry.get_by_code(room_code)
+        if target_gm is None:
+            return jsonify({"error": "Room not found."}), 404
+        token = _extract_player_token(room_code)
+        is_player = bool(token and target_gm.is_valid_player_token(token))
+        is_owner_host = _resolve_host_game() is target_gm
+        if not is_player and not is_owner_host:
+            return jsonify({"error": "Missing or invalid player token."}), 401
+        return _get_lyrics_response(target_gm)
+
     @app.route("/api/room/<room_code>")
     def api_room_info(room_code: str):
+        limited = _rate_limit_check("room_lookup", 30, 60.0)
+        if limited is not None:
+            return limited
         target_gm = room_registry.get_by_code(room_code)
         info = target_gm.get_room_info(room_code) if target_gm is not None else None
         if info is None:
@@ -1619,6 +2053,9 @@ def create_app(
 
     @app.route("/api/room/<room_code>/join", methods=["POST"])
     def api_room_join(room_code: str):
+        limited = _rate_limit_check("room_write", 30, 60.0)
+        if limited is not None:
+            return limited
         data = request.get_json(silent=True) or {}
         player_name = data.get("player")
         existing_token = data.get("token")
@@ -1633,11 +2070,14 @@ def create_app(
         if err:
             status_code = 409 if "already joined" in err else 400
             return jsonify({"error": err}), status_code
+        if payload and payload.get("token"):
+            _remember_player_token(room_code, str(payload["token"]))
         return jsonify(payload)
 
     @app.route("/api/room/<room_code>/state")
     def api_room_state(room_code: str):
-        token = request.headers.get("X-Player-Token") or request.args.get("token", "")
+        header_tok = request.headers.get("X-Player-Token")
+        token = _extract_player_token(room_code)
         if not token:
             return jsonify({"error": "Missing player token"}), 401
         target_gm = room_registry.get_by_code(room_code)
@@ -1651,6 +2091,8 @@ def create_app(
         if err:
             status_code = 404 if "Room not found" in err else 401
             return jsonify({"error": err}), status_code
+        if header_tok:
+            _remember_player_token(room_code, header_tok)
         resp = jsonify(payload)
         resp.headers["ETag"] = f'W/"v{payload.get("state_version", target_gm.state_version)}"'
         resp.headers["Cache-Control"] = "no-cache"
@@ -1659,7 +2101,7 @@ def create_app(
     @app.route("/api/room/<room_code>/stream")
     def api_room_stream(room_code: str):
         """Server-Sent Events stream pushing room state only when state_version changes."""
-        token = request.headers.get("X-Player-Token") or request.args.get("token", "")
+        token = _extract_player_token(room_code)
         if not token:
             return jsonify({"error": "Missing player token"}), 401
         target_gm = room_registry.get_by_code(room_code)
@@ -1669,6 +2111,33 @@ def create_app(
         if err or initial is None:
             status_code = 404 if err and "Room not found" in err else 401
             return jsonify({"error": err or "Session not found."}), status_code
+
+        clean_room = target_gm.room_code.upper()
+        ip_addr = _client_ip()
+        tok_key = (clean_room, token)
+        with sse_lock:
+            if (
+                sse_by_token.get(tok_key, 0) >= MAX_SSE_PER_TOKEN
+                or sse_by_room.get(clean_room, 0) >= MAX_SSE_PER_ROOM
+                or sse_by_ip.get(ip_addr, 0) >= MAX_SSE_PER_IP
+            ):
+                return jsonify({"error": "Too many active stream connections."}), 429
+            sse_by_token[tok_key] = sse_by_token.get(tok_key, 0) + 1
+            sse_by_room[clean_room] = sse_by_room.get(clean_room, 0) + 1
+            sse_by_ip[ip_addr] = sse_by_ip.get(ip_addr, 0) + 1
+
+        def _release_sse() -> None:
+            with sse_lock:
+                for mapping, key in (
+                    (sse_by_token, tok_key),
+                    (sse_by_room, clean_room),
+                    (sse_by_ip, ip_addr),
+                ):
+                    new_val = mapping.get(key, 0) - 1
+                    if new_val <= 0:
+                        mapping.pop(key, None)
+                    else:
+                        mapping[key] = new_val
 
         @stream_with_context
         def _event_stream():
@@ -1705,6 +2174,7 @@ def create_app(
                         yield ": ping\n\n"
             finally:
                 target_gm.unsubscribe(sub_q)
+                _release_sse()
 
         return Response(
             _event_stream(),
@@ -1719,7 +2189,7 @@ def create_app(
     @app.route("/api/room/<room_code>/vote", methods=["POST"])
     def api_room_vote(room_code: str):
         data = request.get_json(silent=True) or {}
-        token = request.headers.get("X-Player-Token") or data.get("token", "")
+        token = _extract_player_token(room_code, data)
         guess = data.get("guess")
         guess_type = data.get("type", "owner")
         if not isinstance(token, str) or not token:
@@ -1810,7 +2280,7 @@ def create_app(
     @app.route("/api/room/<room_code>/skip", methods=["POST"])
     def api_room_skip(room_code: str):
         data = request.get_json(silent=True) or {}
-        token = request.headers.get("X-Player-Token") or data.get("token", "")
+        token = _extract_player_token(room_code, data)
         expected_index = data.get("round_index")
         if expected_index is not None and not _is_strict_int(expected_index):
             return jsonify({"error": "Invalid 'round_index' parameter"}), 400
@@ -1839,11 +2309,16 @@ def create_app(
 
     @app.route("/api/current")
     def api_current():
-        return jsonify(_resolve_host_game().get_current_payload())
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
+        return jsonify(target_gm.get_current_payload())
 
     @app.route("/api/play", methods=["POST"])
     def api_play():
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         if target_gm.get_current_song() is None:
             return jsonify({"error": "No song to play"}), 400
 
@@ -1857,13 +2332,15 @@ def create_app(
             return jsonify(
                 {"error": "Spotify playback failed. Make sure Spotify is open and active on a device."}
             ), 502
-        except Exception as exc:
+        except Exception:
             logger.exception("Unexpected playback error")
-            return jsonify({"error": str(exc)}), 500
+            return jsonify({"error": "Unexpected playback error."}), 500
 
     @app.route("/api/pause", methods=["POST"])
     def api_pause():
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         has_auth, token_info = _get_room_host_token(target_gm, allow_session=True)
         if not has_auth:
             return jsonify({"error": "Connect your Spotify account to control playback."}), 401
@@ -1876,9 +2353,9 @@ def create_app(
         except SpotifyException as exc:
             logger.error("Spotify pause error: %s", exc)
             return jsonify({"error": "Could not pause Spotify playback."}), 502
-        except Exception as exc:
+        except Exception:
             logger.exception("Unexpected pause error")
-            return jsonify({"error": str(exc)}), 500
+            return jsonify({"error": "Unexpected pause error."}), 500
 
     @app.route("/api/next", methods=["POST"])
     def api_next():
@@ -1887,12 +2364,16 @@ def create_app(
         if expected_index is not None and not _is_strict_int(expected_index):
             return jsonify({"error": "Invalid 'expected_index' parameter"}), 400
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         supervisor.note_transition(target_gm)
         return jsonify(target_gm.advance(expected_index=expected_index))
 
     @app.route("/api/previous", methods=["POST"])
     def api_previous():
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         supervisor.note_transition(target_gm)
         return jsonify(target_gm.previous())
 
@@ -1903,12 +2384,16 @@ def create_app(
         if not _is_strict_int(new_index):
             return jsonify({"error": "Invalid 'index' parameter"}), 400
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         supervisor.note_transition(target_gm)
         return jsonify(target_gm.jump_to(new_index))
 
     @app.route("/api/status")
     def api_status():
         target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         host_mp = target_gm.get_host_round_state()
         try:
             has_auth, token_info = _get_room_host_token(target_gm, allow_session=True)
@@ -1954,16 +2439,21 @@ def create_app(
             )
         except Exception as exc:
             logger.warning("Playback status polling error: %s", exc)
-            return jsonify({"error": str(exc), "scores": target_gm.scores, **host_mp}), 500
+            return jsonify(
+                {"error": "Could not check playback status.", "scores": target_gm.scores, **host_mp}
+            ), 500
 
     @app.route("/api/score", methods=["POST"])
     def api_score():
+        target_gm = _resolve_host_game()
+        if target_gm is None:
+            return jsonify({"error": "Host session required for this room."}), 403
         data = request.get_json(silent=True) or {}
         player = data.get("player")
         delta = data.get("delta", 1)
         if not isinstance(player, str) or not _is_strict_int(delta):
             return jsonify({"error": "Invalid 'player' or 'delta' parameter"}), 400
-        return jsonify(_resolve_host_game().update_score(player, delta))
+        return jsonify(target_gm.update_score(player, delta))
 
     return app
 

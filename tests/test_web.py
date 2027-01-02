@@ -142,6 +142,7 @@ class TestWebApp(unittest.TestCase):
 
         self.spotify.fetch_playlist_songs.side_effect = fake_fetch
 
+        self.client.get("/host")
         start_res = self.client.post(
             "/api/setup/start",
             json={"players": [{"name": "Alice", "link": "https://open.spotify.com/playlist/abc"}]},
@@ -415,6 +416,7 @@ class TestWebApp(unittest.TestCase):
             Song(player="Alice", title="T1", artist="A1", uri="spotify:track:1", duration_ms=100_000)
         ]
 
+        self.client.get("/host")
         start_res = self.client.post(
             "/api/setup/start",
             json={"players": [{"name": "Alice", "link": "https://open.spotify.com/playlist/abc"}]},
@@ -860,6 +862,236 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(next_b["room_code"], room_b)
         self.assertEqual(next_b["internal_index"], 1)
         self.assertEqual(self.game.current_index, 0)
+
+    def test_host_routes_reject_idor_and_unauthenticated_access_in_web_mode(self) -> None:
+        import time
+        from urllib.parse import parse_qs, urlparse
+
+        self.spotify.uses_web_oauth.return_value = True
+        fake_oauth = MagicMock()
+        fake_oauth.get_authorize_url.side_effect = lambda: (
+            f"https://accounts.spotify.com/authorize?state={self.spotify.create_host_oauth.call_args.kwargs['state']}"
+        )
+        fake_oauth.get_access_token.return_value = {
+            "access_token": "tok_owner",
+            "refresh_token": "ref_owner",
+            "expires_at": int(time.time()) + 3600,
+        }
+        self.spotify.create_host_oauth.return_value = fake_oauth
+
+        host_a = self.app.test_client()
+        host_a.get("/host")
+        room_a = host_a.get("/api/lobby/state").get_json()["room_code"]
+        gm_a = self.app.room_registry.get_by_code(room_a)
+        gm_a.start_new_game(
+            {"Alice": "u1"},
+            [Song(player="Alice", title="Secret", artist="Art", uri="spotify:track:sec")],
+            guess_owner=True,
+            guess_song=True,
+            preserve_lobby=True,
+        )
+        login_a = host_a.get("/auth/host/login")
+        st_a = parse_qs(urlparse(login_a.headers["Location"]).query)["state"][0]
+        self.assertEqual(host_a.get(f"/auth/spotify/callback?code=c1&state={st_a}").status_code, 302)
+
+        attacker = self.app.test_client()
+        for method, path, kwargs in (
+            ("POST", f"/api/play?room={room_a}", {}),
+            ("POST", f"/api/pause?room={room_a}", {}),
+            ("POST", f"/api/reveal?room={room_a}", {}),
+            ("POST", f"/api/score?room={room_a}", {"json": {"player": "Alice", "delta": 999}}),
+            ("GET", f"/api/current?room={room_a}", {}),
+            ("POST", f"/api/next?room={room_a}", {}),
+            ("POST", f"/api/replay?room={room_a}", {}),
+            ("DELETE", f"/api/lobby/player/Alice?room={room_a}", {}),
+            ("GET", f"/api/lyrics?room={room_a}", {}),
+            ("GET", "/api/current", {"headers": {"X-Room-Code": room_a}}),
+        ):
+            res = attacker.open(path, method=method, **kwargs)
+            self.assertEqual(res.status_code, 403, f"Expected 403 for {method} {path}, got {res.status_code}")
+
+        self.spotify.start_playback.assert_not_called()
+        self.spotify.pause_playback.assert_not_called()
+
+    def test_oauth_login_csrf_and_open_redirect_blocked(self) -> None:
+        import time
+        from urllib.parse import parse_qs, urlparse
+
+        self.spotify.uses_web_oauth.return_value = True
+        fake_host_oauth = MagicMock()
+        fake_host_oauth.get_authorize_url.side_effect = lambda: (
+            f"https://accounts.spotify.com/authorize?state={self.spotify.create_host_oauth.call_args.kwargs['state']}"
+        )
+        fake_host_oauth.get_access_token.return_value = {
+            "access_token": "tok_victim",
+            "expires_at": int(time.time()) + 3600,
+        }
+        self.spotify.create_host_oauth.return_value = fake_host_oauth
+
+        # Host Login CSRF: attacker generates state, victim clicks callback link -> 400
+        attacker = self.app.test_client()
+        victim = self.app.test_client()
+        attacker.get("/host")
+        login_res = attacker.get("/auth/host/login")
+        host_state = parse_qs(urlparse(login_res.headers["Location"]).query)["state"][0]
+        victim_cb = victim.get(f"/auth/spotify/callback?code=victim_code&state={host_state}")
+        self.assertEqual(victim_cb.status_code, 400)
+        fake_host_oauth.get_access_token.assert_not_called()
+
+        # Player Login CSRF: missing oauth_state in session must be rejected
+        player = self.app.test_client()
+        player_cb = player.get("/auth/spotify/callback?code=abc&state=forged")
+        self.assertEqual(player_cb.status_code, 302)
+        self.assertIn("auth_error=invalid_state", player_cb.headers["Location"])
+
+        # Open redirect via backslash next parameter is sanitized to "/"
+        fake_player_oauth = MagicMock()
+        fake_player_oauth.get_authorize_url.return_value = "https://accounts.spotify.com/authorize?p=1"
+        self.spotify.create_player_oauth.return_value = fake_player_oauth
+        player.get("/auth/spotify/login?next=/\\evil.example")
+        with player.session_transaction() as sess:
+            self.assertEqual(sess["oauth_next"], "/")
+
+    def test_csrf_cross_site_origin_and_fetch_site_blocked(self) -> None:
+        self.client.get("/host")
+        bad_origin = self.client.post("/api/reveal", headers={"Origin": "https://evil.example"})
+        self.assertEqual(bad_origin.status_code, 403)
+        null_origin = self.client.post("/api/reveal", headers={"Origin": "null"})
+        self.assertEqual(null_origin.status_code, 403)
+        bad_fetch = self.client.post("/api/reveal", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(bad_fetch.status_code, 403)
+        bad_referer = self.client.post("/api/reveal", headers={"Referer": "https://evil.example/page"})
+        self.assertEqual(bad_referer.status_code, 403)
+
+    def test_security_headers_and_no_inline_script_on_landing(self) -> None:
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(res.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(res.headers.get("Referrer-Policy"), "no-referrer")
+        csp = res.headers.get("Content-Security-Policy") or ""
+        self.assertIn("script-src 'self'", csp)
+        self.assertNotIn(b"<script>", res.data)
+        self.assertIn(b"landing.js", res.data)
+
+        self.spotify.has_cached_token.return_value = False
+        api_res = self.client.get("/api/host/spotify")
+        self.assertEqual(api_res.headers.get("Cache-Control"), "no-store")
+
+    def test_dos_limits_payload_size_rate_limit_sse_and_room_collision(self) -> None:
+        # 1. Payload > 256 KB rejected with 413
+        big_res = self.client.post(
+            "/api/score",
+            data=b"{" + b"a" * (300 * 1024) + b"}",
+            content_type="application/json",
+        )
+        self.assertEqual(big_res.status_code, 413)
+
+        # 2. RoomRegistry.create_room regenerates colliding codes instead of overwriting
+        existing_gm = self.app.room_registry.create_room()
+        existing_code = existing_gm.room_code
+        codes = iter([existing_code, existing_code, "ZZ99"])
+        from unittest.mock import patch
+
+        with patch.object(GameManager, "_generate_room_code", side_effect=lambda: next(codes)):
+            new_gm = self.app.room_registry.create_room()
+        self.assertEqual(new_gm.room_code, "ZZ99")
+        self.assertIs(self.app.room_registry.get_by_code(existing_code), existing_gm)
+
+        # 3. SSE works via HttpOnly session cookie (no ?token=) and enforces per-token cap (3)
+        self.game.start_new_game(
+            {"Alice": "u1"},
+            [Song(player="Alice", title="T1", artist="A1", uri="spotify:track:1")],
+        )
+        room = self.game.room_code
+        join_res = self.client.post(f"/api/room/{room}/join", json={"player": "Alice"})
+        self.assertEqual(join_res.status_code, 200)
+
+        streams = []
+        try:
+            for _ in range(3):
+                s = self.client.get(f"/api/room/{room}/stream", buffered=False)
+                self.assertEqual(s.status_code, 200)
+                first_chunk = next(s.response).decode("utf-8")
+                self.assertIn("event: state", first_chunk)
+                streams.append(s)
+            fourth = self.client.get(f"/api/room/{room}/stream", buffered=False)
+            self.assertEqual(fourth.status_code, 429)
+        finally:
+            for s in reversed(streams):
+                s.close()
+
+        # After closing streams, a new stream is allowed again
+        reopened = self.client.get(f"/api/room/{room}/stream", buffered=False)
+        self.assertEqual(reopened.status_code, 200)
+        reopened.close()
+
+        # 4. Rate limit on /api/room/<code> triggers 429 after 30 lookups/min
+        statuses = [self.client.get(f"/api/room/{room}").status_code for _ in range(31)]
+        self.assertEqual(statuses[-1], 429)
+
+    def test_room_lyrics_isolated_and_authenticated(self) -> None:
+        from unittest.mock import patch
+
+        gm_b = self.app.room_registry.create_room()
+        gm_b.start_new_game(
+            {"Bob": "u2"},
+            [Song(player="Bob", title="Beta Song", artist="Beta Art", uri="spotify:track:b9")],
+        )
+        room_b = gm_b.room_code
+
+        # Unauthenticated request rejected with 401
+        self.assertEqual(self.client.get(f"/api/room/{room_b}/lyrics").status_code, 401)
+
+        tok_b = self.client.post(f"/api/room/{room_b}/join", json={"player": "Bob"}).get_json()["token"]
+        # Blocked before reveal
+        self.assertEqual(
+            self.client.get(f"/api/room/{room_b}/lyrics", headers={"X-Player-Token": tok_b}).status_code,
+            403,
+        )
+        gm_b.reveal_round()
+        with patch("spotishuffle.web._fetch_lyrics", return_value="Beta lyrics text"):
+            res = self.client.get(f"/api/room/{room_b}/lyrics", headers={"X-Player-Token": tok_b})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.get_json()["lyrics"], "Beta lyrics text")
+
+    def test_web_mode_disables_global_player_store_and_blocks_private_guest_playlist(self) -> None:
+        import time
+        from urllib.parse import parse_qs, urlparse
+
+        self.spotify.uses_web_oauth.return_value = True
+        fake_oauth = MagicMock()
+        fake_oauth.get_authorize_url.side_effect = lambda: (
+            f"https://accounts.spotify.com/authorize?state={self.spotify.create_host_oauth.call_args.kwargs['state']}"
+        )
+        fake_oauth.get_access_token.return_value = {
+            "access_token": "tok_h",
+            "expires_at": int(time.time()) + 3600,
+        }
+        self.spotify.create_host_oauth.return_value = fake_oauth
+        self.spotify.fetch_playlist_songs.side_effect = PermissionError("private")
+
+        self.client.get("/host")
+        login = self.client.get("/auth/host/login")
+        st = parse_qs(urlparse(login.headers["Location"]).query)["state"][0]
+        self.client.get(f"/auth/spotify/callback?code=c&state={st}")
+
+        start_res = self.client.post(
+            "/api/setup/start",
+            json={"players": [{"name": "Guest", "link": "https://open.spotify.com/playlist/priv"}]},
+        )
+        self.assertEqual(start_res.status_code, 202)
+        prog = {}
+        for _ in range(50):
+            prog = self.client.get("/api/setup/progress").get_json()
+            if prog["status"] in {"done", "error"}:
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(prog["status"], "error")
+        self.assertTrue(any("private" in w.lower() for w in prog["warnings"]))
+        self.assertTrue(self.spotify.fetch_playlist_songs.call_args.kwargs.get("require_public"))
+        self.assertFalse(self.players_path.exists())
 
 
 if __name__ == "__main__":

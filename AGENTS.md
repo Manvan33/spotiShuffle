@@ -49,6 +49,7 @@ static/
   js/setup.js        # Host lobby polling, host Spotify status/self-register, async setup progress bar
   js/confetti.js     # Dependency-free canvas confetti (mobile dpr=1, low-core particle scaling)
   js/help.js         # Help modal & QR zoom modal controller
+  js/landing.js      # Landing page room-code form handler (no inline scripts for strict CSP)
 
 tests/
   test_game.py       # Unit tests for GameManager & PlayerStore
@@ -98,8 +99,13 @@ tests/
   - Keep `confetti.js` at `dpr = 1` on touch/mobile and reduced particle count on low-core devices.
   - Keep `spotify_client.py` preferring `images[1]` (`300×300`) over `images[0]` (`640×640`).
 - **Static cache busting**: `web.py` computes a SHA-256 content hash of `static/` at boot (`@app.url_defaults` appends `?v=<hash>`) and serves `/static/*` with `SEND_FILE_MAX_AGE_DEFAULT = 31536000`.
-- **Memory bounds**: `lyrics_cache` is an LRU `OrderedDict` capped at 500 entries; `player_oauth_tokens` prunes entries older than 6 hours.
-- **Accessibility**: `.lb-icon.miss` uses muted grey (not red) so colorblind players can distinguish hit vs miss clearly; `prefers-reduced-motion: reduce` disables animations.
+- **Memory bounds**: `lyrics_cache` is an LRU `OrderedDict` capped at 500 entries (guarded by `lyrics_lock`); `pending_host_oauth` (500), `host_oauth_tokens` (2 000), and `player_oauth_tokens` (2 000) prune expired entries and evict oldest entries.
+- **Security invariants (public deployment)**:
+  - **Host room ownership & OAuth isolation**: In web OAuth mode (`uses_web_oauth() is True`), host tokens live only in memory per browser session (`host_spotify_oauth_id`) and room (`room_host_oauth`) — `/data/.cache` and `/data/players.json` are never read or written. `_resolve_host_game()` strictly checks `session["host_room_code"]` + `session["host_session_id"]` against `room_owner_sessions` (never accepts `?room=` or `X-Room-Code`).
+  - **OAuth Login CSRF & redirects**: Both host and player OAuth callbacks require exact session-bound `state` matching (constant-time `hmac.compare_digest`), and `next` is validated by `_is_safe_local_redirect()`.
+  - **CSRF & HTTP hardening**: Mutating requests reject cross-site `Sec-Fetch-Site` / `Origin` / `Referer`; `after_request` sets strict CSP (`script-src 'self'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, HSTS (when `secure_cookies`), and `Cache-Control: no-store` on `/api/` and `/auth/`. `ProxyFix` sets `x_host=0, x_prefix=0`; set `SPOTISHUFFLE_PUBLIC_URL` in production for canonical invite/QR URLs.
+  - **DoS & session limits**: `MAX_CONTENT_LENGTH = 256 KB`, `MAX_ROOMS = 250` (`SPOTISHUFFLE_MAX_ROOMS`, lobbies idle-evicted at 20 min, games at 2 h), `MAX_LOBBY_PLAYERS = 30`, playlist `max_fetch = 300`, guest `playlist_url` enforces `require_public=True`, sliding-window `RateLimiter`, SSE connection caps (3/token, 15/IP, 60/room), and server-minted player tokens only (rejecting client-chosen fixation).
+  - **Accessibility**: `.lb-icon.miss` uses muted grey (not red) so colorblind players can distinguish hit vs miss clearly; `prefers-reduced-motion: reduce` disables animations.
 
 ---
 
@@ -142,7 +148,8 @@ tests/
 | `GET /api/room/<code>` | None | Room info (lobby vs started, players, joined) |
 | `POST /api/room/<code>/join` | None | Claim a seat, returns `token` |
 | `GET /api/room/<code>/state` | `X-Player-Token` / `?token=` | Full player state (supports `ETag` / `304`) |
-| `GET /api/room/<code>/stream` | `X-Player-Token` / `?token=` | SSE push stream (`event: state`, `event: closed`) |
+| `GET /api/room/<code>/stream` | Cookie / `X-Player-Token` | SSE push stream (`event: state`, `event: closed`; capped per token/IP/room) |
+| `GET /api/room/<code>/lyrics` | Cookie / `X-Player-Token` / Host | Post-reveal plain lyrics from `lrclib.net` (LRU cached, room-isolated) |
 | `POST /api/room/<code>/vote` | `X-Player-Token` | Lock vote `{guess, type: "owner"|"song"|"artist"}` |
 | `POST /api/room/<code>/skip` | `X-Player-Token` | Vote skip (post-reveal, strict majority advances) |
 | `GET /api/current` | Host | Current song payload (or `finished` stats + tracklist) |
@@ -161,9 +168,9 @@ tests/
 ### Local Validation (run before every commit or deploy)
 ```bash
 # 1. JS syntax checks
-node --check static/js/i18n.js && node --check static/js/ui.js && node --check static/js/play.js && node --check static/js/game.js && node --check static/js/setup.js && node --check static/js/confetti.js && node --check static/js/help.js
+node --check static/js/i18n.js && node --check static/js/ui.js && node --check static/js/play.js && node --check static/js/game.js && node --check static/js/setup.js && node --check static/js/confetti.js && node --check static/js/help.js && node --check static/js/landing.js
 
-# 2. Python unit tests (35 tests, no live Spotify needed)
+# 2. Python unit & security tests (no live Spotify needed)
 uv run python -m unittest discover -s tests -v
 
 # 3. Whitespace / patch hygiene

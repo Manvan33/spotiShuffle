@@ -384,10 +384,16 @@
         if (statusEl && step) statusEl.textContent = step;
         if (detailEl) detailEl.textContent = detail || "";
         if (authLink) {
-            if (authUrl) {
-                authLink.href = authUrl;
+            const safeAuthUrl =
+                typeof authUrl === "string" &&
+                (authUrl.startsWith("https://accounts.spotify.com/") || authUrl.startsWith("/"))
+                    ? authUrl
+                    : null;
+            if (safeAuthUrl) {
+                authLink.href = safeAuthUrl;
                 authLink.hidden = false;
             } else {
+                authLink.href = "#";
                 authLink.hidden = true;
             }
         }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hmac
 import json
 import queue
 import random
@@ -21,6 +22,7 @@ ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 MAX_ROUND_POINTS = 1000
 MIN_ROUND_POINTS = 200
 DEFAULT_SONGS_PER_PLAYER = 15
+MAX_LOBBY_PLAYERS = 30
 SONG_MODES = ("title_only", "artist_only", "both_combined", "both_separate")
 
 
@@ -214,6 +216,7 @@ class GameManager:
         scoring_window_seconds: float = 30.0,
     ) -> None:
         self._lock = threading.RLock()
+        self._custom_rng = rng is not None
         self._rng = rng or random.Random()
         self._clock = clock or time.monotonic
         self._scoring_window_seconds = max(1.0, float(scoring_window_seconds))
@@ -288,7 +291,30 @@ class GameManager:
             return self._last_activity_at
 
     def _generate_room_code(self) -> str:
-        return "".join(self._rng.choice(ROOM_CODE_ALPHABET) for _ in range(4))
+        if self._custom_rng:
+            return "".join(self._rng.choice(ROOM_CODE_ALPHABET) for _ in range(4))
+        return "".join(secrets.choice(ROOM_CODE_ALPHABET) for _ in range(4))
+
+    def regenerate_room_code(self) -> str:
+        """Generate and assign a fresh room code under lock (used on registry collision)."""
+        with self._lock:
+            self._room_code = self._generate_room_code()
+            self._bump_version_locked()
+            return self._room_code
+
+    def is_valid_player_token(self, token: str) -> bool:
+        """Return True if `token` belongs to a seated player or registered lobby player."""
+        if not token:
+            return False
+        with self._lock:
+            for known in self._player_by_token:
+                if hmac.compare_digest(known, token):
+                    return True
+            for entry in self._lobby_players.values():
+                known = entry.get("client_token")
+                if isinstance(known, str) and hmac.compare_digest(known, token):
+                    return True
+            return False
 
     def _has_song_choice_locked(self) -> bool:
         return self._guess_song and self._song_mode in {"title_only", "both_combined", "both_separate"}
@@ -537,18 +563,33 @@ class GameManager:
             clean_name = name.strip()
             if not clean_name:
                 return None, "Please enter your name."
+            if clean_name not in self._lobby_players and len(self._lobby_players) >= MAX_LOBBY_PLAYERS:
+                return None, f"Lobby is full (max {MAX_LOBBY_PLAYERS} players)."
 
-            # If this client already registered under another name, replace that entry
+            # Only accept existing_token if it actually matches an existing lobby player token
+            matched_token: str | None = None
+            matched_name: str | None = None
             if existing_token:
                 for old_name, old_entry in list(self._lobby_players.items()):
-                    if old_entry.get("client_token") == existing_token and old_name != clean_name:
-                        del self._lobby_players[old_name]
+                    old_tok = old_entry.get("client_token")
+                    if isinstance(old_tok, str) and hmac.compare_digest(old_tok, existing_token):
+                        matched_token = old_tok
+                        matched_name = old_name
+                        break
+
+            # If this client already registered under another name, replace that entry
+            if matched_name is not None and matched_name != clean_name:
+                del self._lobby_players[matched_name]
 
             existing_entry = self._lobby_players.get(clean_name)
-            if existing_entry and existing_entry.get("client_token") != existing_token:
-                return None, f"{clean_name} is already registered in the lobby."
+            if existing_entry:
+                entry_tok = existing_entry.get("client_token")
+                if not matched_token or not isinstance(entry_tok, str) or not hmac.compare_digest(
+                    entry_tok, matched_token
+                ):
+                    return None, f"{clean_name} is already registered in the lobby."
 
-            client_token = existing_token or secrets.token_urlsafe(16)
+            client_token = matched_token or secrets.token_urlsafe(16)
             self._lobby_players[clean_name] = {
                 "name": clean_name,
                 "source_type": source_type,
@@ -830,7 +871,7 @@ class GameManager:
 
             current_token = self._joined_by_player.get(player_name)
             if current_token is not None:
-                if existing_token and existing_token == current_token:
+                if existing_token and hmac.compare_digest(existing_token, current_token):
                     return {
                         "room_code": self._room_code,
                         "player": player_name,
@@ -838,11 +879,17 @@ class GameManager:
                     }, None
                 return None, f"{player_name} has already joined on another device."
 
-            if existing_token and existing_token in self._player_by_token:
-                old_player = self._player_by_token.pop(existing_token)
-                self._joined_by_player.pop(old_player, None)
+            # Only reuse existing_token if it is already issued by this room (prevents fixation)
+            matched_token: str | None = None
+            if existing_token:
+                for known_tok in list(self._player_by_token.keys()):
+                    if hmac.compare_digest(known_tok, existing_token):
+                        matched_token = known_tok
+                        old_player = self._player_by_token.pop(known_tok)
+                        self._joined_by_player.pop(old_player, None)
+                        break
 
-            token = existing_token or secrets.token_urlsafe(16)
+            token = matched_token or secrets.token_urlsafe(16)
             self._joined_by_player[player_name] = token
             self._player_by_token[token] = player_name
             self._bump_version_locked()
